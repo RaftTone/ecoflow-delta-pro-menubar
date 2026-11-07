@@ -1,0 +1,11 @@
+[Unit]
+Description=EcoFlow: журнал сонячного входу (один рядок)
+OnFailure=job-failed@%n.service
+
+[Service]
+Type=oneshot
+User=rafttone
+Nice=10
+MemoryMax=128M
+WorkingDirectory=/home/rafttone/ajax
+ExecStart=/home/rafttone/ajax/.venv/bin/python /home/rafttone/ajax/ecoflow_solar_log.py --once

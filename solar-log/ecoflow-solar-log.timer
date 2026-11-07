@@ -1,0 +1,10 @@
+[Unit]
+Description=EcoFlow журнал сонця: раз на хвилину
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

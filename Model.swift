@@ -1,6 +1,6 @@
 // Модель даних EcoFlow: конфіг із Keychain, знімок стану, підписаний API (читання й запис), стан картки.
 //
-// 🔑 «Вхід» = лише ЗОВНІШНІЙ: мережа (inv.inputWatts) + DC-вхід (mppt.inWatts: сонця в власника нема, сюди в екстрених випадках йде Tesla). Застосунок EcoFlow показує
+// 🔑 «Вхід» = лише ЗОВНІШНІЙ: мережа (inv.inputWatts) + DC-вхід (mppt.inWatts: сонячні панелі; раніше сюди в екстрених випадках подавали Tesla). Застосунок EcoFlow показує
 // pd.wattsInSum, куди входить і перелив з другої батареї в основну (315 Вт при вимкненому світлі); тут,
 // як просив власник, без мережі й сонця вхід = 0.
 //
@@ -54,7 +54,7 @@ struct Snapshot {
     var socMaster: Double?
     var socSlave: Double?
     var acInW = 0.0                  // inv.inputWatts: мережа
-    var dcInW = 0.0                  // mppt.inWatts: DC-вхід (сонця нема, власник в екстрених випадках подає сюди Tesla)
+    var dcInW = 0.0                  // mppt.inWatts: DC-вхід = сонячні панелі
     var acInV = 0.0
     var acOutW = 0.0                 // inv.outputWatts
     var dc12W = 0.0                  // mppt.dcdc12vWatts («12V DC»)
@@ -74,8 +74,55 @@ struct Snapshot {
     var fetched = Date()
 
     var externalInW: Double { acInW + dcInW }
+    /// Те, що реально віддається споживачам (AC і порти).
+    var loadOutW: Double { acOutW + dc12W + carW + usb1 + usb2 + qc1 + qc2 + c1 + c2 }
+    /// Перелив з основного блока в додаткову батарею: `pd.wattsOutSum` його рахує як «вихід», хоча з станції це нікуди не йде.
+    /// Менше 20 Вт = власне споживання електроніки, не показуємо.
+    var batteryTransferW: Double { supportsControls ? (totalOutW - loadOutW >= 20 ? totalOutW - loadOutW : 0) : 0 }
+    /// «Вихід» у картці: без переливу між батареями (для інших моделей без змін).
+    var shownOutW: Double { batteryTransferW > 0 ? loadOutW : totalOutW }
+    /// Сонце дає більше, ніж споживає станція (живе відмічається зеленим).
+    var solarSurplus: Bool { dcInW >= 5 && dcInW > shownOutW }
     var grid: Bool { acInV > 50 }
     var charging: Bool { externalInW > 5 }
+    /// Чистий заряд батареї: вхід більший за споживання (блискавка в менюбарі й підпис «До повної»).
+    var netCharging: Bool { externalInW > 5 && externalInW > shownOutW }
+}
+
+// MARK: - Журнал сонця (веде Pi: ecoflow_solar_log.py, раз на хвилину; Mac читає його по ssh)
+
+struct SolarHistory {
+    var since: Date, now: Date
+    var wh: Double                                   // вироблено за період, Вт·год
+    var points: [(t: Date, solar: Double, load: Double)]
+
+    static let hoursChoices: [Double] = [1, 6, 24, 168]
+
+    /// `host` = запис із ~/.ssh/config (ключі без пароля). Скрипт лежить у ~/ajax на сервері.
+    static func fetch(host: String, hours: Double) async -> SolarHistory? {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+                p.arguments = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "--", host,
+                               "~/ajax/.venv/bin/python ~/ajax/ecoflow_solar_log.py --history \(hours)"]
+                let out = Pipe()
+                p.standardOutput = out
+                p.standardError = Pipe()
+                guard (try? p.run()) != nil else { return cont.resume(returning: nil) }
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                guard p.terminationStatus == 0,
+                      let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let since = o["since"] as? Double, let now = o["now"] as? Double,
+                      let pts = o["points"] as? [[Double]] else { return cont.resume(returning: nil) }
+                cont.resume(returning: SolarHistory(
+                    since: Date(timeIntervalSince1970: since), now: Date(timeIntervalSince1970: now),
+                    wh: (o["wh"] as? Double) ?? 0,
+                    points: pts.compactMap { $0.count >= 3 ? (Date(timeIntervalSince1970: $0[0]), $0[1], $0[2]) : nil }))
+            }
+        }
+    }
 }
 
 // MARK: - API
@@ -162,7 +209,7 @@ enum EcoFlowAPI {
             s.soc = number(f["ems.f32LcdShowSoc"])
             s.socMaster = number(f["bmsMaster.soc"])
             s.socSlave = number(f["bmsSlave1.soc"])
-            s.acInW = n("inv.inputWatts"); s.dcInW = n("mppt.inWatts")
+            s.acInW = n("inv.inputWatts"); s.dcInW = n("mppt.inWatts") / 10     // 🔑 mppt.inWatts у десятих частках вата (740 = 74 Вт)
             s.acInV = n("inv.acInVol") / 1000
             s.acOutW = n("inv.outputWatts"); s.dc12W = n("mppt.dcdc12vWatts"); s.carW = n("pd.carWatts")
             s.usb1 = n("pd.usb1Watts"); s.usb2 = n("pd.usb2Watts")
@@ -212,6 +259,10 @@ final class Model: ObservableObject {
     @Published var editSpeed = 1550
     @Published var busy = false
     @Published var result: [String] = []
+    @Published var solar: SolarHistory?
+    @Published var solarHours: Double = UserDefaults.standard.object(forKey: "solarHours") as? Double ?? 1 {
+        didSet { defaults.set(solarHours, forKey: "solarHours"); solar = nil }
+    }
 
     static let maxRange = 50...100, minRange = 0...30, speedRange = 200...2900
     static let maxDevices = 8                       // стеля запитів за хвилину: по одному на пристрій
@@ -249,6 +300,15 @@ final class Model: ObservableObject {
         pinned = p
     }
 
+    /// Графік сонця з'являється лише коли задано сервер журналу: `defaults write ua.rafttone.ecoflowbar solarLogHost <ssh-хост>`.
+    var solarHost: String? { defaults.string(forKey: "solarLogHost") }
+
+    func loadSolar() async {
+        guard let host = solarHost else { return }
+        let h = solarHours
+        if let r = await SolarHistory.fetch(host: host, hours: h), h == solarHours { solar = r }
+    }
+
     var isStale: Bool { snap.map { Date().timeIntervalSince($0.fetched) > 300 } ?? true }
 
     var dirty: Bool {
@@ -256,12 +316,27 @@ final class Model: ObservableObject {
         return editMax != s.maxSoc || editMin != s.minSoc || editSpeed != s.acChargeW
     }
 
-    /// Підтягнути поля керування зі станції, але не затирати те, що людина зараз правила.
+    /// Останні значення зі станції, з якими синхронізовано чернетку: за ними видно, яке поле людина справді правила.
+    private var base: (max: Int?, min: Int?, speed: Int?) = (nil, nil, nil)
+
+    /// Підтягнути поля керування зі станції. Поле, яке людина не чіпала (збігається з попереднім значенням станції),
+    /// слідує за станцією, навіть якщо станцію змінили ззовні (автопідсилення зарядки на Pi); те, що вона правила, не затираємо.
     func syncEdits(force: Bool = false) {
-        guard let s = snap, force || !dirty, !busy else { return }
-        if let v = s.maxSoc { editMax = v }
-        if let v = s.minSoc { editMin = v }
-        if let v = s.acChargeW { editSpeed = v }
+        guard let s = snap, !busy else { return }
+        if force || base == (nil, nil, nil) || !dirtyAgainst(base) {
+            if let v = s.maxSoc { editMax = v }
+            if let v = s.minSoc { editMin = v }
+            if let v = s.acChargeW { editSpeed = v }
+        } else {
+            if let v = s.maxSoc, editMax == base.max { editMax = v }
+            if let v = s.minSoc, editMin == base.min { editMin = v }
+            if let v = s.acChargeW, editSpeed == base.speed { editSpeed = v }
+        }
+        base = (s.maxSoc, s.minSoc, s.acChargeW)
+    }
+
+    private func dirtyAgainst(_ b: (max: Int?, min: Int?, speed: Int?)) -> Bool {
+        editMax != b.max || editMin != b.min || editSpeed != b.speed
     }
 
     @discardableResult
@@ -284,7 +359,6 @@ final class Model: ObservableObject {
         if selectedSN == nil || !devices.contains(where: { $0.sn == selectedSN }) {
             selectedSN = (cfg.sn.flatMap { s in devices.first { $0.sn == s }?.sn }) ?? devices.first?.sn
         }
-        let wasClean = !dirty
         var firstError: String?
         // Усі пристрої паралельно: у панелі видно заряд кожного, в менюбарі можна закріпити будь-який.
         let results = await withTaskGroup(of: (String, Result<Snapshot, Error>).self) { group -> [(String, Result<Snapshot, Error>)] in
@@ -305,7 +379,7 @@ final class Model: ObservableObject {
             }
         }
         error = firstError
-        if wasClean { syncEdits() }
+        syncEdits()
         return firstError == nil
     }
 

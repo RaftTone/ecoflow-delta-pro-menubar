@@ -124,8 +124,13 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         for (sn, it) in items {
             guard let b = it.button else { continue }
             let s = model.snaps[sn] ?? (sn == "_none" ? model.snap : nil)
-            b.image = Look.battery(soc: s?.soc, bolt: s?.charging ?? false)
-            b.title = ""
+            b.image = Look.battery(soc: s?.soc, bolt: s?.netCharging ?? false)
+            let sun = s?.dcInW ?? 0                                  // ват від сонця поруч із кільцем, лише число
+            let green = s?.solarSurplus ?? false
+            b.attributedTitle = NSAttributedString(string: sun >= 5 ? " \(Int(sun.rounded()))W" : "", attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: green ? NSColor.systemGreen : NSColor.labelColor])
+            b.imagePosition = sun >= 5 ? .imageLeft : .imageOnly
             let name = model.devices.first { $0.sn == sn }?.name ?? "EcoFlow"
             b.toolTip = s?.soc.map { "\(name): \(Int($0.rounded()))%" } ?? "\(name): " + L.t("no data", "даних нема")
             b.appearsDisabled = s.map { Date().timeIntervalSince($0.fetched) > 300 } ?? true     // застарілі дані = притемнено
@@ -149,6 +154,10 @@ func renderCards(to dir: URL) {
         } else {
             s.acOutW = 503; s.totalOutW = 508; s.dsgRemainMin = 649; s.chgRemainMin = 15000; s.dc12W = 0; s.c1 = 5
         }
+        s.dcInW = grid ? 0 : 980
+        let t0 = Date().addingTimeInterval(-3600)                 // тестова крива за годину
+        m.solar = SolarHistory(since: t0, now: Date(), wh: 842,
+                               points: (0..<60).map { (t0.addingTimeInterval(Double($0) * 60), 300 + 700 * sin(Double($0) / 19), 420) })
         m.devices = [Device(sn: "A", name: "DELTA Pro", online: true, product: "")]
         m.snaps["A"] = s
         m.selectedSN = "A"
@@ -229,7 +238,7 @@ if args.contains("--once") {
             for d in list {
                 do {
                     let s = try await EcoFlowAPI.fetch(cfg, sn: d.sn)
-                    print("\(d.name) [\(d.sn.prefix(4))…] soc=\(s.soc ?? -1) batteries=\(s.socMaster ?? -1)/\(s.socSlave ?? -1) INPUT=\(s.externalInW) (grid \(s.acInW), Tesla/DC \(s.dcInW)) OUTPUT=\(s.totalOutW) AC=\(s.acOutW) | controls=\(s.supportsControls) limits \(s.minSoc ?? -1)…\(s.maxSoc ?? -1)% speed \(s.acChargeW ?? -1) W | remaining \(s.dsgRemainMin ?? -1) min")
+                    print("\(d.name) [\(d.sn.prefix(4))…] soc=\(s.soc ?? -1) batteries=\(s.socMaster ?? -1)/\(s.socSlave ?? -1) INPUT=\(s.externalInW) (grid \(s.acInW), solar/DC \(s.dcInW)) OUTPUT=\(s.shownOutW) (+battery \(s.batteryTransferW)) AC=\(s.acOutW) | controls=\(s.supportsControls) limits \(s.minSoc ?? -1)…\(s.maxSoc ?? -1)% speed \(s.acChargeW ?? -1) W | remaining \(s.dsgRemainMin ?? -1) min")
                 } catch { print("\(d.name): ERROR \(error.localizedDescription)") }
             }
         } catch { print("ERROR: \(error.localizedDescription)") }

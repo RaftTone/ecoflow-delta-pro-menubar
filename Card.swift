@@ -1,6 +1,7 @@
 // Картка по кліку (SwiftUI у NSPopover): за мотивами застосунку EcoFlow, але українською, і «Вхід» лише зовнішній.
 
 import SwiftUI
+import Charts
 
 extension Color {
     static let efGreen = Color(red: 0.20, green: 0.80, blue: 0.45)
@@ -141,6 +142,103 @@ private struct BatteryBar: View {
     }
 }
 
+// MARK: - Графік сонця
+
+private struct SolarTile: View {
+    @ObservedObject var model: Model
+    let nowW: Double
+    let surplus: Bool
+
+    private var title: [String] { [L.t("1 h", "1 год"), L.t("6 h", "6 год"), L.t("24 h", "24 год"), L.t("7 d", "7 дн")] }
+
+    var body: some View {
+        Tile {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(L.t("Solar", "Сонце")).font(.system(size: 12, weight: .medium)).foregroundStyle(surplus ? Color.efGreen : Color.efOrange)
+                    Text(verbatim: "\(Int(nowW.rounded())) \(L.w)").font(.system(size: 15, weight: .bold, design: .rounded)).monospacedDigit()
+                    Spacer()
+                    if let wh = model.solar?.wh {
+                        Text(verbatim: wh >= 1000 ? String(format: "%.1f ", wh / 1000) + L.t("kWh", "кВт·год") : "\(Int(wh.rounded())) " + L.t("Wh", "Вт·год"))
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                }
+                chart.frame(height: 78)
+                HStack(spacing: 6) {
+                    ForEach(Array(SolarHistory.hoursChoices.enumerated()), id: \.offset) { i, h in
+                        Chip(title: title[i], filled: model.solarHours == h, tint: .efOrange, small: true) { model.solarHours = h }
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .task(id: model.solarHours) {                      // поки картка на екрані: оновлювати раз на хвилину
+            while !Task.isCancelled {
+                await model.loadSolar()
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+            }
+        }
+    }
+
+    /// Криву сонця ріжемо на відрізки: зелений, де сонце більше за споживання, жовтий інакше. На перетині додаємо точку, щоб колір мінявся без стрибка.
+    static func runs(_ pts: [(t: Date, solar: Double, load: Double)]) -> [(green: Bool, pts: [(t: Date, w: Double)])] {
+        var out: [(green: Bool, pts: [(t: Date, w: Double)])] = []
+        var prev: (t: Date, solar: Double, load: Double)?
+        for p in pts {
+            let g = p.solar > p.load
+            if let q = prev, (q.solar > q.load) != g {
+                let d0 = q.solar - q.load, d1 = p.solar - p.load
+                let f = d0 / (d0 - d1)                                    // частка шляху до перетину
+                let cross = (t: q.t.addingTimeInterval(p.t.timeIntervalSince(q.t) * f), w: q.solar + (p.solar - q.solar) * f)
+                out[out.count - 1].pts.append(cross)
+                out.append((g, [cross]))
+            } else if prev == nil {
+                out.append((g, []))
+            }
+            out[out.count - 1].pts.append((p.t, p.solar))
+            prev = p
+        }
+        return out
+    }
+
+    @ViewBuilder private var chart: some View {
+        if let s = model.solar {
+            let top = max(100, (s.points.flatMap { [$0.solar, $0.load] }.max() ?? 0) * 1.1)
+            Chart {
+                ForEach(Array(SolarTile.runs(s.points).enumerated()), id: \.offset) { i, run in
+                    let c = run.green ? Color.efGreen : Color.efOrange
+                    ForEach(Array(run.pts.enumerated()), id: \.offset) { _, p in
+                        AreaMark(x: .value("t", p.t), y: .value("W", p.w), series: .value("run", i))
+                            .foregroundStyle(LinearGradient(colors: [c.opacity(0.55), c.opacity(0.05)], startPoint: .top, endPoint: .bottom))
+                        LineMark(x: .value("t", p.t), y: .value("W", p.w), series: .value("run", i)).foregroundStyle(c)
+                    }
+                }
+                ForEach(Array(s.points.enumerated()), id: \.offset) { _, p in          // споживання станції, пунктиром
+                    LineMark(x: .value("t", p.t), y: .value("W", p.load), series: .value("run", "load"))
+                        .foregroundStyle(Color.secondary.opacity(0.8)).lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                }
+            }
+            .chartXScale(domain: s.since...s.now)
+            .chartYScale(domain: 0...top)
+            .chartXAxis {
+                AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+                    AxisGridLine().foregroundStyle(Color.primary.opacity(0.08))
+                    AxisValueLabel(format: model.solarHours <= 24 ? .dateTime.hour().minute() : .dateTime.weekday(.abbreviated))
+                }
+            }
+            .chartYAxis {
+                AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { _ in
+                    AxisGridLine().foregroundStyle(Color.primary.opacity(0.08))
+                    AxisValueLabel()
+                }
+            }
+        } else {
+            Text(L.t("Loading…", "Завантажую…")).font(.system(size: 11)).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
 // MARK: - Картка
 
 struct CardView: View {
@@ -158,6 +256,7 @@ struct CardView: View {
                 BatteryBar(soc: s.soc ?? 0, minSoc: $model.editMin, maxSoc: $model.editMax,
                            pending: model.dirty, enabled: !model.busy, showLimits: s.supportsControls)
                 flows(s)
+                if model.solarHost != nil || model.solar != nil { SolarTile(model: model, nowW: s.dcInW, surplus: s.solarSurplus) }
                 if s.supportsControls {
                     ports(s)
                     controls(s)
@@ -230,7 +329,7 @@ struct CardView: View {
     }
 
     private func heroParts(_ s: Snapshot) -> (String, Double?, String?) {
-        if s.charging {
+        if s.netCharging {           // чистий заряд: вхід більший за споживання (сонце 80 Вт при навантаженні 260 = розряд)
             if (s.soc ?? 0) >= 99 { return (L.t("Battery", "Заряд"), nil, L.t("Full", "Повна")) }
             if let m = s.chgRemainMin, m > 0, m < 48 * 60 { return (L.t("To full", "До повної"), m, nil) }
             return (L.t("Battery", "Заряд"), nil, L.t("Charging", "Заряджається"))
@@ -250,7 +349,7 @@ struct CardView: View {
     private func flows(_ s: Snapshot) -> some View {
         HStack(alignment: .top, spacing: 10) {
             flow(L.t("Input", "Вхід"), watts: s.externalInW, note: inputNote(s), color: .secondary, line: Color.primary.opacity(0.15))
-            flow(L.t("Output", "Вихід"), watts: s.totalOutW, note: "", color: .efOrange, line: .efOrange)
+            flow(L.t("Output", "Вихід"), watts: s.shownOutW, note: s.batteryTransferW > 0 ? L.t("→ battery \(Int(s.batteryTransferW.rounded()))", "→ батарея \(Int(s.batteryTransferW.rounded()))") : "", color: .efOrange, line: .efOrange)
         }
     }
 
@@ -274,7 +373,7 @@ struct CardView: View {
         if s.charging {
             var parts: [String] = []
             if s.acInW > 5 { parts.append(L.t("grid", "мережа")) }
-            if s.dcInW > 5 { parts.append("Tesla") }
+            if s.dcInW > 5 { parts.append(L.t("solar", "сонце")) }
             return parts.joined(separator: " + ")
         }
         return L.t("no mains", "мережі немає")
