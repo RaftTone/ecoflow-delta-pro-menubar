@@ -55,7 +55,8 @@ struct Snapshot {
     var socSlave: Double?
     var acInW = 0.0                  // inv.inputWatts: мережа
     var dcInW = 0.0                  // mppt.inWatts: DC-вхід = сонячні панелі
-    var acInV = 0.0
+    var panelV = 0.0                 // mppt.inVol/10: напруга гілки панелей (0 Вт при ~100 В = станція не бере)
+    var acInV = 0.0                  // inv.acInVol/1000: напруга мережі на вході
     var acOutW = 0.0                 // inv.outputWatts
     var dc12W = 0.0                  // mppt.dcdc12vWatts («12V DC»)
     var carW = 0.0                   // pd.carWatts («12V 30A»)
@@ -84,6 +85,8 @@ struct Snapshot {
     /// Сонце дає більше, ніж споживає станція (живе відмічається зеленим).
     var solarSurplus: Bool { dcInW >= 5 && dcInW > shownOutW }
     var grid: Bool { acInV > 50 }
+    /// Мережа поза 230 В ±10% (207…253): підсвічуємо жовтим.
+    var gridVBad: Bool { grid && (acInV < 207 || acInV > 253) }
     var charging: Bool { externalInW > 5 }
     /// Чистий заряд батареї: вхід більший за споживання (блискавка в менюбарі й підпис «До повної»).
     var netCharging: Bool { externalInW > 5 && externalInW > shownOutW }
@@ -95,8 +98,9 @@ struct SolarHistory {
     var since: Date, now: Date
     var wh: Double                                   // вироблено за період, Вт·год
     var points: [(t: Date, solar: Double, load: Double)]
+    var volts: [(t: Date, v: Double, lo: Double, hi: Double)] = []   // напруга мережі по відрах: середня, мін, макс (лише відра, де мережа була)
 
-    static let hoursChoices: [Double] = [1, 6, 24, 168]
+    static let hoursChoices: [Double] = [1, 6, 24, 72, 168, 720]
 
     /// `host` = запис із ~/.ssh/config (ключі без пароля). Скрипт лежить у ~/ajax на сервері.
     static func fetch(host: String, hours: Double) async -> SolarHistory? {
@@ -119,7 +123,8 @@ struct SolarHistory {
                 cont.resume(returning: SolarHistory(
                     since: Date(timeIntervalSince1970: since), now: Date(timeIntervalSince1970: now),
                     wh: (o["wh"] as? Double) ?? 0,
-                    points: pts.compactMap { $0.count >= 3 ? (Date(timeIntervalSince1970: $0[0]), $0[1], $0[2]) : nil }))
+                    points: pts.compactMap { $0.count >= 3 ? (Date(timeIntervalSince1970: $0[0]), $0[1], $0[2]) : nil },
+                    volts: pts.compactMap { $0.count >= 8 && $0[5] > 0 ? (Date(timeIntervalSince1970: $0[0]), $0[5], $0[6], $0[7]) : nil }))
             }
         }
     }
@@ -209,7 +214,7 @@ enum EcoFlowAPI {
             s.soc = number(f["ems.f32LcdShowSoc"])
             s.socMaster = number(f["bmsMaster.soc"])
             s.socSlave = number(f["bmsSlave1.soc"])
-            s.acInW = n("inv.inputWatts"); s.dcInW = n("mppt.inWatts") / 10     // 🔑 mppt.inWatts у десятих частках вата (740 = 74 Вт)
+            s.acInW = n("inv.inputWatts"); s.dcInW = n("mppt.inWatts") / 10; s.panelV = n("mppt.inVol") / 10     // 🔑 mppt.inWatts у десятих частках вата (740 = 74 Вт)
             s.acInV = n("inv.acInVol") / 1000
             s.acOutW = n("inv.outputWatts"); s.dc12W = n("mppt.dcdc12vWatts"); s.carW = n("pd.carWatts")
             s.usb1 = n("pd.usb1Watts"); s.usb2 = n("pd.usb2Watts")
@@ -220,6 +225,20 @@ enum EcoFlowAPI {
             s.maxSoc = i("ems.maxChargeSoc"); s.minSoc = i("ems.minDsgSoc"); s.acChargeW = i("inv.cfgSlowChgWatts")
             s.chgRemainMin = number(f["ems.chgRemainTime"]); s.dsgRemainMin = number(f["ems.dsgRemainTime"])
             s.tempC = number(f["bmsMaster.temp"])
+            // 🔑 ems.dsgRemainTime рахує лише батареї, що розряджаються зараз: додаткова, яка ще не стала в паралель
+            // (вища напруга, потужність 0), у запас не входить (10.11: 851 хв при трьох батареях замість ~1250).
+            // Множимо оцінку станції на (заряд усіх блоків) / (заряд тих, що розряджаються). Блоки bmsSlaveN хмара
+            // віддає через раз, тому додаткові беремо з kit.productInfoDetails; нема його = лишається число станції.
+            if let m = s.dsgRemainMin, let kits = f["kit.productInfoDetails"] as? [[String: Any]] {
+                let floor = Double(s.minSoc ?? 0)
+                var all = max(0, (s.socMaster ?? s.soc ?? 0) - floor), active = all
+                for k in kits {
+                    guard let soc = number(k["f32Soc"]), soc > 0 else { continue }      // порожній роз'єм
+                    all += max(0, soc - floor)
+                    if abs(number(k["curPower"]) ?? 0) >= 5 { active += max(0, soc - floor) }
+                }
+                if active > 0 { s.dsgRemainMin = m * all / active }
+            }
         } else {
             s.soc = first(["ems.f32LcdShowSoc", "bms_bmsStatus.f32ShowSoc", "bms_emsStatus.f32LcdShowSoc", "bms_bmsStatus.soc",
                            "pd.soc", "bmsMaster.soc", "bms_emsStatus.lcdShowSoc", "ems.lcdShowSoc"])
@@ -323,6 +342,8 @@ final class Model: ObservableObject {
     /// слідує за станцією, навіть якщо станцію змінили ззовні (автопідсилення зарядки на Pi); те, що вона правила, не затираємо.
     func syncEdits(force: Bool = false) {
         guard let s = snap, !busy else { return }
+        // станцію змінив хтось інший (автопідсилення Pi): старе «✓ підтвердила» вже бреше
+        if !force, base != (nil, nil, nil), (s.maxSoc, s.minSoc, s.acChargeW) != base { result = [] }
         if force || base == (nil, nil, nil) || !dirtyAgainst(base) {
             if let v = s.maxSoc { editMax = v }
             if let v = s.minSoc { editMin = v }

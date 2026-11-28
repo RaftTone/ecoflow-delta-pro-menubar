@@ -127,10 +127,15 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             b.image = Look.battery(soc: s?.soc, bolt: s?.netCharging ?? false)
             let sun = s?.dcInW ?? 0                                  // ват від сонця поруч із кільцем, лише число
             let green = s?.solarSurplus ?? false
-            b.attributedTitle = NSAttributedString(string: sun >= 5 ? " \(Int(sun.rounded()))W" : "", attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
-                .foregroundColor: green ? NSColor.systemGreen : NSColor.labelColor])
-            b.imagePosition = sun >= 5 ? .imageLeft : .imageOnly
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            let t = NSMutableAttributedString(string: sun >= 5 ? " \(Int(sun.rounded()))W" : "", attributes: [
+                .font: font, .foregroundColor: green ? NSColor.systemGreen : NSColor.labelColor])
+            if let s, s.grid, s.acInW > 5 {                          // заряд від мережі: напруга входу, жовта поза 207…253 В
+                t.append(NSAttributedString(string: " \(Int(s.acInV.rounded()))V", attributes: [
+                    .font: font, .foregroundColor: s.gridVBad ? NSColor.systemOrange : NSColor.labelColor]))
+            }
+            b.attributedTitle = t
+            b.imagePosition = t.length > 0 ? .imageLeft : .imageOnly
             let name = model.devices.first { $0.sn == sn }?.name ?? "EcoFlow"
             b.toolTip = s?.soc.map { "\(name): \(Int($0.rounded()))%" } ?? "\(name): " + L.t("no data", "даних нема")
             b.appearsDisabled = s.map { Date().timeIntervalSince($0.fetched) > 300 } ?? true     // застарілі дані = притемнено
