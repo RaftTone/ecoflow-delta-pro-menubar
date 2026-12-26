@@ -72,7 +72,18 @@ struct Snapshot {
     var dsgRemainMin: Double?
     var tempC: Double?
     var supportsControls = false     // лише DELTA Pro (legacy-команди): для інших моделей картка тільки читає
-    var fetched = Date()
+    var fetched = Date()             // коли хмара востаннє віддала НОВІ дані інвертора (див. keepingAge)
+    var invFields = ""               // усі поля inv.* одним рядком: за ними видно, чи дані живі
+
+    /// 🔑 Хмара EcoFlow відповідає «успішно» і застиглими даними: DELTA 2 26.12 віддавала ту саму мережу 209,6 В до 56 хв, хоча світла вже не було.
+    /// У живих даних inv.* міняється щохвилини (напруги в мВ), тому незмінні поля = той самий старий знімок, і вік лишаємо старий.
+    func keepingAge(of old: Snapshot?) -> Snapshot {
+        guard let old, !invFields.isEmpty, invFields == old.invFields else { return self }
+        var s = self
+        s.fetched = old.fetched
+        return s
+    }
+    var stale: Bool { Date().timeIntervalSince(fetched) > 300 }
 
     var externalInW: Double { acInW + dcInW }
     /// Те, що реально віддається споживачам (AC і порти).
@@ -209,6 +220,7 @@ enum EcoFlowAPI {
         func first(_ keys: [String]) -> Double? { for k in keys { if let v = number(f[k]) { return v } }; return nil }
         func i(_ k: String) -> Int? { number(f[k]).map { Int($0.rounded()) } }
         var s = Snapshot()
+        s.invFields = f.keys.filter { $0.hasPrefix("inv.") }.sorted().map { "\($0)=\(f[$0]!)" }.joined(separator: "&")
         s.supportsControls = f["ems.f32LcdShowSoc"] != nil && f["inv.cfgSlowChgWatts"] != nil
         if s.supportsControls {
             s.soc = number(f["ems.f32LcdShowSoc"])
@@ -243,6 +255,7 @@ enum EcoFlowAPI {
             s.soc = first(["ems.f32LcdShowSoc", "bms_bmsStatus.f32ShowSoc", "bms_emsStatus.f32LcdShowSoc", "bms_bmsStatus.soc",
                            "pd.soc", "bmsMaster.soc", "bms_emsStatus.lcdShowSoc", "ems.lcdShowSoc"])
             s.acInW = first(["inv.inputWatts", "pd.wattsInSum"]) ?? 0
+            s.acInV = n("inv.acInVol") / 1000        // DELTA 2: мВ, як у DELTA Pro (звірено 25.12.2026)
             s.totalOutW = first(["pd.wattsOutSum", "inv.outputWatts"]) ?? 0
             s.acOutW = first(["inv.outputWatts"]) ?? s.totalOutW
             s.chgRemainMin = first(["ems.chgRemainTime", "bms_emsStatus.chgRemainTime", "pd.remainTime"])
@@ -328,7 +341,7 @@ final class Model: ObservableObject {
         if let r = await SolarHistory.fetch(host: host, hours: h), h == solarHours { solar = r }
     }
 
-    var isStale: Bool { snap.map { Date().timeIntervalSince($0.fetched) > 300 } ?? true }
+    var isStale: Bool { snap?.stale ?? true }
 
     var dirty: Bool {
         guard let s = snap, s.supportsControls else { return false }
@@ -395,7 +408,7 @@ final class Model: ObservableObject {
         }
         for (sn, r) in results {
             switch r {
-            case .success(let s): snaps[sn] = s
+            case .success(let s): snaps[sn] = s.keepingAge(of: snaps[sn])
             case .failure(let e): if sn == selectedSN { firstError = e.localizedDescription }
             }
         }
@@ -431,7 +444,7 @@ final class Model: ObservableObject {
             for _ in 0..<10 {                              // станція застосовує не миттєво
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 if let fresh = try? await EcoFlowAPI.fetch(cfg, sn: sn) {
-                    snaps[sn] = fresh
+                    snaps[sn] = fresh.keepingAge(of: snaps[sn])
                     if job.read(fresh) == job.target { confirmed = true; break }
                 }
             }

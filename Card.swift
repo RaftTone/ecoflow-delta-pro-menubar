@@ -388,7 +388,7 @@ struct CardView: View {
                 hero(s)
                 BatteryBar(soc: s.soc ?? 0, minSoc: $model.editMin, maxSoc: $model.editMax,
                            pending: model.dirty, enabled: !model.busy, showLimits: s.supportsControls)
-                flows(s)
+                flows(s).opacity(s.stale ? 0.4 : 1)
                 if model.solarHost != nil || model.solar != nil {
                     SolarTile(model: model, nowW: s.dcInW, nowV: s.panelV, surplus: s.solarSurplus)
                     GridTile(model: model, s: s)
@@ -465,6 +465,7 @@ struct CardView: View {
     }
 
     private func heroParts(_ s: Snapshot) -> (String, Double?, String?) {
+        if s.stale { return (L.t("Battery", "Заряд"), nil, L.t("No fresh data", "Нема свіжих даних")) }
         if s.netCharging {           // чистий заряд: вхід більший за споживання (сонце 80 Вт при навантаженні 260 = розряд)
             if (s.soc ?? 0) >= 99 { return (L.t("Battery", "Заряд"), nil, L.t("Full", "Повний")) }
             if let m = s.chgRemainMin, m > 0, m < 48 * 60 { return (L.t("To full", "До повної"), m, nil) }

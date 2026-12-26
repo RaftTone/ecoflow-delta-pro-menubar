@@ -124,13 +124,13 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         for (sn, it) in items {
             guard let b = it.button else { continue }
             let s = model.snaps[sn] ?? (sn == "_none" ? model.snap : nil)
-            b.image = Look.battery(soc: s?.soc, bolt: s?.netCharging ?? false)
+            b.image = Look.battery(soc: s?.soc, bolt: s.map { $0.netCharging && !$0.stale } ?? false)
             let sun = s?.dcInW ?? 0                                  // ват від сонця поруч із кільцем, лише число
             let green = s?.solarSurplus ?? false
             let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
             let t = NSMutableAttributedString(string: sun >= 5 ? " \(Int(sun.rounded()))W" : "", attributes: [
                 .font: font, .foregroundColor: green ? NSColor.systemGreen : NSColor.labelColor])
-            if let s, s.grid, s.acInW > 5 {                          // заряд від мережі: напруга входу, жовта поза 207…253 В
+            if let s, !s.stale, s.grid, s.acInW > 5 {                          // заряд від мережі: напруга входу, жовта поза 207…253 В
                 t.append(NSAttributedString(string: " \(Int(s.acInV.rounded()))V", attributes: [
                     .font: font, .foregroundColor: s.gridVBad ? NSColor.systemOrange : NSColor.labelColor]))
             }
@@ -138,7 +138,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             b.imagePosition = t.length > 0 ? .imageLeft : .imageOnly
             let name = model.devices.first { $0.sn == sn }?.name ?? "EcoFlow"
             b.toolTip = s?.soc.map { "\(name): \(Int($0.rounded()))%" } ?? "\(name): " + L.t("no data", "даних нема")
-            b.appearsDisabled = s.map { Date().timeIntervalSince($0.fetched) > 300 } ?? true     // застарілі дані = притемнено
+            b.appearsDisabled = s?.stale ?? true     // застарілі дані = притемнено
         }
     }
 }
@@ -229,6 +229,20 @@ if let i = args.firstIndex(of: "--cards") {
     let dir = URL(fileURLWithPath: i + 1 < args.count ? args[i + 1] : ".")
     _ = NSApplication.shared
     MainActor.assumeIsolated { renderCards(to: dir) }
+    exit(0)
+}
+
+if args.contains("--selftest") {
+    func snap(_ v: Int, _ t: Date) -> Snapshot {
+        var s = try! EcoFlowAPI.parse(["pd.soc": 97, "inv.inputWatts": 79, "inv.acInVol": v])
+        s.fetched = t
+        return s
+    }
+    let old = snap(209625, Date().addingTimeInterval(-600))
+    precondition(snap(209625, Date()).keepingAge(of: old).stale, "застиглі дані мають бути застарілими")
+    precondition(!snap(209700, Date()).keepingAge(of: old).stale, "нові дані мають бути свіжими")
+    precondition(!snap(209625, Date()).keepingAge(of: nil).stale, "перший знімок свіжий")
+    print("selftest ok")
     exit(0)
 }
 
