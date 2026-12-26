@@ -5,7 +5,7 @@
   ecoflow_solar_log.py --history HRS   віддати JSON для віджета Mac: точки (усереднені відра) + кВт·год за період
   ecoflow_solar_log.py --selftest
 
-Рядок: [unix_ts, сонце_Вт (mppt.inWatts/10: станція віддає десяті частки вата), мережа_Вт (inv.inputWatts), споживання_Вт (AC + порти), заряд_%, напруга_панелей_В (mppt.inVol/10, з 09.11), напруга_мережі_В (inv.acInVol/1000, з 10.11; у старих рядках нема)].
+Рядок: [unix_ts, сонце_Вт, мережа_Вт (inv.inputWatts), споживання_Вт (AC + порти), заряд_%, напруга_панелей_В (з 09.11), напруга_мережі_В (inv.acInVol/1000, з 10.11; у старих рядках нема)]. Застиглі дані хмари не пишемо.
 """
 import json
 import sys
@@ -15,22 +15,49 @@ from pathlib import Path
 import ecoflow_client as ef
 
 LOG = Path(__file__).resolve().parent / "solar_log.jsonl"
+SEEN = LOG.with_name("solar_log.seen.json")       # останній знімок inv.*: чи дані живі
+STALE_S = 300
 KEEP_S = 30 * 86400
 MAX_POINTS = 120
 MAX_GAP_S = 180          # довший розрив у журналі не рахуємо як вироблену енергію
 
 
-def sample() -> list:
-    cfg = ef.load_config()
-    cfg["sn"] = cfg.get("sn") or ef.device_list(cfg)[0]["sn"]
-    f = ef._flatten(ef.quota_all(cfg["sn"], cfg))
+def to_row(f: dict, ts: int) -> list:
     g = lambda k: float(f.get(k) or 0)
+    pro = "ems.f32LcdShowSoc" in f                  # DELTA Pro; у DELTA 2 інші назви й одиниці
+    solar = g("mppt.inWatts") / (10 if pro else 1)  # DELTA Pro: десяті частки вата, DELTA 2: вати
+    panel_v = g("mppt.inVol") / (10 if pro else 1000)   # DELTA Pro: 1065 = 106,5 В; DELTA 2: мВ
+    grid_v = g("inv.acInVol") / 1000                # мВ: 181144 = 181,1 В
     # Споживання = змінний струм + порти (без переливу між батареями, який рахує pd.wattsOutSum).
     load = sum(g(k) for k in ("inv.outputWatts", "mppt.dcdc12vWatts", "pd.carWatts", "pd.usb1Watts", "pd.usb2Watts",
                               "pd.qcUsb1Watts", "pd.qcUsb2Watts", "pd.typec1Watts", "pd.typec2Watts"))
-    return [int(time.time()), round(g("mppt.inWatts") / 10), round(g("inv.inputWatts")),   # mppt у десятих частках вата
-            round(load), round(g("ems.f32LcdShowSoc"), 1), round(g("mppt.inVol") / 10, 1),   # inVol 1065 = 106,5 В
-            round(g("inv.acInVol") / 1000, 1)]                                # acInVol у мВ: 181144 = 181,1 В
+    if not pro and grid_v <= 50:
+        # DELTA 2 не показує дрібне навантаження AC і власне споживання; без мережі їх видно зі струму батареї (мінус = розряд)
+        load = max(load, solar - g("bms_bmsStatus.amp") * g("bms_bmsStatus.vol") / 1e6)
+    return [ts, round(solar), round(g("inv.inputWatts")), round(load),
+            round(g("ems.f32LcdShowSoc") or g("bms_emsStatus.f32LcdShowSoc"), 1), round(panel_v, 1), round(grid_v, 1)]
+
+
+def frozen(f: dict, now: float, seen: dict) -> tuple[bool, dict]:
+    """Хмара «успішно» віддає і застиглий знімок: inv.* не міняється довше за STALE_S. Такий рядок не пишемо, на графіку буде розрив."""
+    mark = "&".join(f"{k}={f[k]}" for k in sorted(f) if k.startswith("inv."))
+    if mark != seen.get("mark"):
+        return False, {"mark": mark, "since": now}
+    return now - seen.get("since", now) > STALE_S, seen
+
+
+def sample() -> list | None:
+    cfg = ef.load_config()
+    cfg["sn"] = cfg.get("sn") or ef.device_list(cfg)[0]["sn"]
+    f = ef._flatten(ef.quota_all(cfg["sn"], cfg))
+    try:
+        seen = json.loads(SEEN.read_text())
+    except (OSError, ValueError):
+        seen = {}
+    old, new = frozen(f, time.time(), seen)
+    if new is not seen:
+        SEEN.write_text(json.dumps(new))
+    return None if old else to_row(f, int(time.time()))
 
 
 def rows() -> list:
@@ -93,6 +120,15 @@ def selftest() -> None:
     assert mixed["points"][0][5:] == [0, 0, 0], mixed                        # старі рядки без напруги мережі
     late = history(1, now=1000 + 3600, data=[[1600, 600, 0, 0, 0], [1000, 600, 0, 0, 0], [9000, 600, 0, 0, 0]])
     assert late["wh"] == 30 and len(late["points"]) == 2, late             # не по порядку і «з майбутнього»
+    d2 = {"bms_emsStatus.f32LcdShowSoc": "98.2", "bms_bmsStatus.amp": "-900", "bms_bmsStatus.vol": "52000", "pd.carWatts": "5",
+          "mppt.inWatts": "120", "mppt.inVol": "38500", "inv.acInVol": "0"}
+    assert to_row(d2, 1) == [1, 120, 0, 167, 98.2, 38.5, 0.0], to_row(d2, 1)      # 120 сонця + 47 з батареї
+    assert to_row({**d2, "inv.acInVol": "216400"}, 1)[3] == 5                      # є мережа: лише те, що каже станція
+    pro = {"ems.f32LcdShowSoc": "50", "mppt.inWatts": "740", "mppt.inVol": "1065", "inv.outputWatts": "300", "inv.acInVol": "0"}
+    assert to_row(pro, 1) == [1, 74, 0, 300, 50.0, 106.5, 0.0], to_row(pro, 1)
+    _, seen = frozen({"inv.a": "1"}, 0, {})
+    assert not frozen({"inv.a": "1"}, 200, seen)[0] and frozen({"inv.a": "1"}, 400, seen)[0]
+    assert not frozen({"inv.a": "2"}, 400, seen)[0]
     print("selftest ok")
 
 
@@ -107,7 +143,10 @@ if __name__ == "__main__":
             # а довгу недоступність станції ловить ecoflow_autocharge (~36 хв).
             print(f"пропускаю хвилину: {e}")
             sys.exit(0)
-        append(row)
+        if row:
+            append(row)
+        else:
+            print("дані в хмарі застигли, хвилину не пишу")
     elif a[:1] == ["--history"]:
         print(json.dumps(history(float(a[1]))))
     elif a[:1] == ["--selftest"]:

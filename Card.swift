@@ -149,6 +149,7 @@ private struct SolarTile: View {
     let nowW: Double
     let nowV: Double
     let surplus: Bool
+    var stale = false
     @State private var hoverT: Date?                       // час під курсором на графіку
 
     private var hoverPoint: (t: Date, solar: Double, load: Double)? {
@@ -170,8 +171,8 @@ private struct SolarTile: View {
                         Spacer()
                         Text(verbatim: L.t("load", "спож.") + " \(Int(p.load.rounded())) \(L.w)").font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
                     } else {
-                        Text(verbatim: "\(Int(nowW.rounded())) \(L.w)").font(.system(size: 15, weight: .bold, design: .rounded)).monospacedDigit()
-                        Text(verbatim: "\(Int(nowV.rounded())) " + L.t("V", "В")).font(.system(size: 12, weight: .medium, design: .rounded)).monospacedDigit().foregroundStyle(.secondary)
+                        Text(verbatim: stale ? "–" : "\(Int(nowW.rounded())) \(L.w)").font(.system(size: 15, weight: .bold, design: .rounded)).monospacedDigit()
+                        Text(verbatim: stale ? "" : "\(Int(nowV.rounded())) " + L.t("V", "В")).font(.system(size: 12, weight: .medium, design: .rounded)).monospacedDigit().foregroundStyle(.secondary)
                         Spacer()
                         if let wh = model.solar?.wh {
                             Text(verbatim: wh >= 1000 ? String(format: "%.1f ", wh / 1000) + L.t("kWh", "кВт·год") : "\(Int(wh.rounded())) " + L.t("Wh", "Вт·год"))
@@ -197,12 +198,15 @@ private struct SolarTile: View {
     }
 
     /// Криву сонця ріжемо на відрізки: зелений, де сонце більше за споживання, жовтий інакше. На перетині додаємо точку, щоб колір мінявся без стрибка.
-    static func runs(_ pts: [(t: Date, solar: Double, load: Double)]) -> [(green: Bool, pts: [(t: Date, w: Double)])] {
+    /// Розрив у журналі (даних не було) рве криву, а не тягне її навскіс.
+    static func runs(_ pts: [(t: Date, solar: Double, load: Double)], gap: TimeInterval = .infinity) -> [(green: Bool, pts: [(t: Date, w: Double)])] {
         var out: [(green: Bool, pts: [(t: Date, w: Double)])] = []
         var prev: (t: Date, solar: Double, load: Double)?
         for p in pts {
             let g = p.solar > p.load
-            if let q = prev, (q.solar > q.load) != g {
+            if let q = prev, p.t.timeIntervalSince(q.t) > gap {
+                out.append((g, []))
+            } else if let q = prev, (q.solar > q.load) != g {
                 let d0 = q.solar - q.load, d1 = p.solar - p.load
                 let f = d0 / (d0 - d1)                                    // частка шляху до перетину
                 let cross = (t: q.t.addingTimeInterval(p.t.timeIntervalSince(q.t) * f), w: q.solar + (p.solar - q.solar) * f)
@@ -221,16 +225,16 @@ private struct SolarTile: View {
         if let s = model.solar {
             let top = max(100, (s.points.flatMap { [$0.solar, $0.load] }.max() ?? 0) * 1.1)
             Chart {
-                ForEach(Array(SolarTile.runs(s.points).enumerated()), id: \.offset) { i, run in
+                ForEach(Array(SolarTile.runs(s.points, gap: s.gap).enumerated()), id: \.offset) { i, run in
                     let c = run.green ? Color.efGreen : Color.efOrange
                     ForEach(Array(run.pts.enumerated()), id: \.offset) { _, p in
-                        AreaMark(x: .value("t", p.t), y: .value("W", p.w), series: .value("run", i))
+                        AreaMark(x: .value("t", p.t), yStart: .value("0", 0), yEnd: .value("W", p.w), series: .value("run", "sun\(i)"))
                             .foregroundStyle(LinearGradient(colors: [c.opacity(0.55), c.opacity(0.05)], startPoint: .top, endPoint: .bottom))
-                        LineMark(x: .value("t", p.t), y: .value("W", p.w), series: .value("run", i)).foregroundStyle(c)
+                        LineMark(x: .value("t", p.t), y: .value("W", p.w), series: .value("run", "sun\(i)")).foregroundStyle(c)
                     }
                 }
-                ForEach(Array(s.points.enumerated()), id: \.offset) { _, p in          // споживання станції, пунктиром
-                    LineMark(x: .value("t", p.t), y: .value("W", p.load), series: .value("run", "load"))
+                ForEach(Array(s.loadRuns.enumerated()), id: \.offset) { _, p in          // споживання станції, пунктиром
+                    LineMark(x: .value("t", p.t), y: .value("W", p.load), series: .value("run", "load\(p.run)"))
                         .foregroundStyle(Color.secondary.opacity(0.8)).lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
                 }
                 if let p = hoverPoint {
@@ -283,10 +287,9 @@ private struct GridTile: View {
 
     /// Відрізки без розривів: відключення (довше за 3 відра) рве лінію, а не тягне її навскіс.
     private func runs(_ h: SolarHistory) -> [[(t: Date, v: Double, lo: Double, hi: Double)]] {
-        let gap = max(180, (h.now.timeIntervalSince(h.since) / 120) * 3)
         var out: [[(t: Date, v: Double, lo: Double, hi: Double)]] = []
         for p in h.volts {
-            if let last = out.last?.last, p.t.timeIntervalSince(last.t) <= gap { out[out.count - 1].append(p) } else { out.append([p]) }
+            if let last = out.last?.last, p.t.timeIntervalSince(last.t) <= h.gap { out[out.count - 1].append(p) } else { out.append([p]) }
         }
         return out
     }
@@ -302,6 +305,9 @@ private struct GridTile: View {
                             .font(.system(size: 12, weight: .medium, design: .rounded)).monospacedDigit().foregroundStyle(.secondary)
                         Spacer()
                         Text(verbatim: "\(Int(p.lo.rounded()))–\(Int(p.hi.rounded())) " + L.t("V", "В")).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                    } else if s.stale {
+                        Text(verbatim: "–").font(.system(size: 15, weight: .bold, design: .rounded)).foregroundStyle(.secondary)
+                        Spacer()
                     } else if s.grid {
                         Text(verbatim: "\(Int(s.acInV.rounded())) " + L.t("V", "В")).font(.system(size: 15, weight: .bold, design: .rounded)).monospacedDigit()
                             .foregroundStyle(s.gridVBad ? Color.efOrange : Color.primary)
@@ -385,18 +391,22 @@ struct CardView: View {
             header
             if model.devices.count > 1 { deviceStrip }
             if let s = model.snap {
-                hero(s)
+                Group {
+                    hero(s)
+                    if s.stale { Text(staleText(s)).font(.system(size: 11)).foregroundStyle(.secondary) }
+                }
                 BatteryBar(soc: s.soc ?? 0, minSoc: $model.editMin, maxSoc: $model.editMax,
                            pending: model.dirty, enabled: !model.busy, showLimits: s.supportsControls)
                 flows(s).opacity(s.stale ? 0.4 : 1)
                 if model.solarHost != nil || model.solar != nil {
-                    SolarTile(model: model, nowW: s.dcInW, nowV: s.panelV, surplus: s.solarSurplus)
+                    SolarTile(model: model, nowW: s.dcInW, nowV: s.panelV, surplus: s.solarSurplus, stale: s.stale)
                     GridTile(model: model, s: s)
                 }
                 if s.supportsControls {
-                    ports(s)
+                    ports(s).opacity(s.stale ? 0.4 : 1)
                     controls(s)
                 } else {
+                    if s.readsPorts { ports(s).opacity(s.stale ? 0.4 : 1) }
                     Text(L.t("Read-only for this model: controls are available for the first-generation DELTA Pro only.",
                              "Цю модель лише читаємо: керування є тільки для DELTA Pro першого покоління."))
                         .font(.system(size: 10)).foregroundStyle(.secondary)
@@ -468,15 +478,25 @@ struct CardView: View {
         if s.stale { return (L.t("Battery", "Заряд"), nil, L.t("No fresh data", "Нема свіжих даних")) }
         if s.netCharging {           // чистий заряд: вхід більший за споживання (сонце 80 Вт при навантаженні 260 = розряд)
             if (s.soc ?? 0) >= 99 { return (L.t("Battery", "Заряд"), nil, L.t("Full", "Повний")) }
-            if let m = s.chgRemainMin, m > 0, m < 48 * 60 { return (L.t("To full", "До повної"), m, nil) }
+            if let m = s.toFullMin, m > 0, m < 48 * 60 { return (L.t("To full", "До повної"), m, nil) }
             return (L.t("Battery", "Заряд"), nil, L.t("Charging", "Заряджається"))
         }
         // вхід покриває споживання (повна, мережа йде напряму на навантаження): станція дає запас на тижні
         if s.externalInW > 5 && s.externalInW >= s.shownOutW - 5 {
             return (L.t("Battery", "Заряд"), nil, (s.soc ?? 0) >= 99 ? L.t("Full", "Повний") : L.t("Not discharging", "Не розряджається"))
         }
-        if let m = s.dsgRemainMin, m > 0, m < 96 * 60 { return (L.t("Remaining", "Залишилось"), m, nil) }
+        // DELTA 2 на мережі: вхід станції 0 Вт, бо батарея повна, а дрібне навантаження вона не показує
+        if s.grid, let b = s.batteryW, b > -30 {
+            return (L.t("Battery", "Заряд"), nil, (s.soc ?? 0) >= 95 ? L.t("Full", "Повний") : L.t("Not discharging", "Не розряджається"))
+        }
+        if let m = s.remainMin, m > 0, m < 96 * 60 { return (L.t("Remaining", "Залишилось"), m, nil) }
         return (L.t("Remaining", "Залишилось"), nil, L.t("unreliable estimate", "оцінка недостовірна"))
+    }
+
+    private func staleText(_ s: Snapshot) -> String {
+        let m = max(1, Int(Date().timeIntervalSince(s.fetched) / 60))
+        let ago = m < 60 ? L.t("\(m) min", "\(m) хв") : L.t("\(m / 60) h \(m % 60) min", "\(m / 60) год \(m % 60) хв")
+        return L.t("Silent for \(ago), last known values below", "Мовчить \(ago), нижче останні відомі дані")
     }
 
     private func big(_ t: String, long: Bool = false) -> some View {
@@ -490,7 +510,7 @@ struct CardView: View {
     private func flows(_ s: Snapshot) -> some View {
         HStack(alignment: .top, spacing: 10) {
             flow(L.t("Input", "Вхід"), watts: s.externalInW, note: inputNote(s), color: .secondary, line: Color.primary.opacity(0.15))
-            flow(L.t("Output", "Вихід"), watts: s.shownOutW, note: s.batteryTransferW > 0 ? L.t("→ battery \(Int(s.batteryTransferW.rounded()))", "→ батарея \(Int(s.batteryTransferW.rounded()))") : "", color: .efOrange, line: .efOrange)
+            flow(L.t("Output", "Вихід"), watts: s.shownOutW, note: outputNote(s), color: .efOrange, line: .efOrange)
         }
     }
 
@@ -510,6 +530,12 @@ struct CardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func outputNote(_ s: Snapshot) -> String {
+        if s.batteryTransferW > 0 { return L.t("→ battery \(Int(s.batteryTransferW.rounded()))", "→ батарея \(Int(s.batteryTransferW.rounded()))") }
+        if s.batteryW != nil, s.grid, s.acOutW == 0 { return L.t("small AC load hidden", "дрібне AC не видно") }
+        return s.outFromBattery ? L.t("incl. station", "разом зі станцією") : ""
+    }
+
     private func inputNote(_ s: Snapshot) -> String {
         if s.charging {
             var parts: [String] = []
@@ -517,6 +543,8 @@ struct CardView: View {
             if s.dcInW > 5 { parts.append(L.t("solar", "сонце")) }
             return parts.joined(separator: " + ")
         }
+        if s.stale { return "" }                 // за старими даними не можна казати, чи є світло
+        if s.grid { return L.t("mains", "мережа") + " \(Int(s.acInV.rounded())) " + L.t("V", "В") }
         return L.t("no mains", "мережі немає")
     }
 

@@ -178,7 +178,26 @@ func renderCards(to dir: URL) {
     }
     let multi = fake(soc: 73, grid: false, dirty: false, multi: true)
     multi.selectedSN = "B"                                   // обрано модель без керування: картка лише читає
-    let cases: [(String, Model)] = [("blackout", fake(soc: 73, grid: false, dirty: false)),
+    func delta2(_ f: [String: Any], age: TimeInterval = 0) -> Model {          // справжній розбір полів DELTA 2
+        let m = fake(soc: 0, grid: false, dirty: false)
+        let base: [String: Any] = ["bms_emsStatus.f32LcdShowSoc": 88, "bms_emsStatus.minDsgSoc": 10, "bms_bmsStatus.amp": -820, "bms_bmsStatus.vol": 52400, "bms_bmsStatus.fullCap": 19232,
+                                   "bms_bmsStatus.temp": 26, "pd.wattsOutSum": 5, "pd.carWatts": 5, "mppt.inWatts": 0, "mppt.inVol": 0, "inv.acInVol": 0, "inv.outputWatts": 0, "inv.cfgAcXboost": 1]
+        var s = try! EcoFlowAPI.parse(base.merging(f) { $1 })
+        s.fetched = Date().addingTimeInterval(-age)
+        m.devices = [Device(sn: "A", name: "DELTA Pro", online: false, product: ""), Device(sn: "D", name: "DELTA 2", online: true, product: "")]
+        m.snaps["D"] = s
+        m.selectedSN = "D"
+        let t0 = Date().addingTimeInterval(-3600)
+        m.solar = SolarHistory(since: t0, now: Date(), wh: 96,
+                               points: (0..<60).filter { !(20..<34).contains($0) }.map { (t0.addingTimeInterval(Double($0) * 60), max(0, 160 * sin(Double($0) / 15)), 43) },
+                               volts: (0..<60).filter { !(20..<34).contains($0) }.map { let v = 216 + 3 * sin(Double($0) / 4); return (t0.addingTimeInterval(Double($0) * 60), v, v - 1, v + 1) })
+        return m
+    }
+    let cases: [(String, Model)] = [("d2-blackout", delta2([:])),
+                                    ("d2-solar", delta2(["mppt.inWatts": 180, "mppt.inVol": 38400, "bms_bmsStatus.amp": 2600])),
+                                    ("d2-mains", delta2(["bms_emsStatus.f32LcdShowSoc": 99.8, "inv.acInVol": 216400, "bms_bmsStatus.amp": -255])),
+                                    ("d2-stale", delta2([:], age: 4300)),
+                                    ("blackout", fake(soc: 73, grid: false, dirty: false)),
                                     ("grid", fake(soc: 34, grid: true, dirty: false)),
                                     ("edit", fake(soc: 73, grid: false, dirty: true)),
                                     ("multi-delta", fake(soc: 73, grid: false, dirty: false, multi: true)),
@@ -242,6 +261,17 @@ if args.contains("--selftest") {
     precondition(snap(209625, Date()).keepingAge(of: old).stale, "застиглі дані мають бути застарілими")
     precondition(!snap(209700, Date()).keepingAge(of: old).stale, "нові дані мають бути свіжими")
     precondition(!snap(209625, Date()).keepingAge(of: nil).stale, "перший знімок свіжий")
+    var raw: [String: Any] = ["bms_emsStatus.f32LcdShowSoc": 60, "bms_emsStatus.minDsgSoc": 10, "bms_bmsStatus.amp": -800, "bms_bmsStatus.vol": 50000,
+                              "bms_bmsStatus.fullCap": 20000, "pd.wattsOutSum": 5, "pd.carWatts": 5, "mppt.inWatts": 0, "mppt.inVol": 1500, "inv.acInVol": 0]
+    let d2 = try! EcoFlowAPI.parse(raw)
+    precondition(d2.shownOutW == 40 && d2.outFromBattery && abs(d2.remainMin! - 768) < 1, "DELTA 2: 800 мА × 50 В = 40 Вт, 512 Вт·год / 40 Вт = 12,8 год")
+    raw["mppt.inWatts"] = 100
+    precondition(try! EcoFlowAPI.parse(raw).shownOutW == 140, "сонце 100 + батарея 40")
+    raw["inv.acInVol"] = 216000; raw["bms_bmsStatus.amp"] = -250
+    precondition(try! EcoFlowAPI.parse(raw).shownOutW == 5, "на мережі показуємо те, що каже станція")
+    let t0 = Date(timeIntervalSince1970: 0)
+    let h = SolarHistory(since: t0, now: t0.addingTimeInterval(3600), wh: 0, points: [0, 60, 1200, 1260].map { (t0.addingTimeInterval($0), 10, 5) })
+    precondition(h.loadRuns.map(\.run) == [0, 0, 1, 1], "розрив 19 хв рве лінію")
     print("selftest ok")
     exit(0)
 }
@@ -257,7 +287,7 @@ if args.contains("--once") {
             for d in list {
                 do {
                     let s = try await EcoFlowAPI.fetch(cfg, sn: d.sn)
-                    print("\(d.name) [\(d.sn.prefix(4))…] soc=\(s.soc ?? -1) batteries=\(s.socMaster ?? -1)/\(s.socSlave ?? -1) INPUT=\(s.externalInW) (grid \(s.acInW), solar/DC \(s.dcInW)) OUTPUT=\(s.shownOutW) (+battery \(s.batteryTransferW)) AC=\(s.acOutW) | controls=\(s.supportsControls) limits \(s.minSoc ?? -1)…\(s.maxSoc ?? -1)% speed \(s.acChargeW ?? -1) W | remaining \(s.dsgRemainMin ?? -1) min")
+                    print("\(d.name) [\(d.sn.prefix(4))…] soc=\(s.soc ?? -1) batteries=\(s.socMaster ?? -1)/\(s.socSlave ?? -1) INPUT=\(s.externalInW) (grid \(s.acInW), solar/DC \(s.dcInW)) OUTPUT=\(s.shownOutW) (+battery \(s.batteryTransferW)) AC=\(s.acOutW) | controls=\(s.supportsControls) limits \(s.minSoc ?? -1)…\(s.maxSoc ?? -1)% speed \(s.acChargeW ?? -1) W | remaining \(s.remainMin.map { String(Int($0)) } ?? "–") min | battery \(s.batteryW.map { String(format: "%.1f", $0) } ?? "–") W, grid \(s.acInV) V, panels \(s.panelV) V")
                 } catch { print("\(d.name): ERROR \(error.localizedDescription)") }
             }
         } catch { print("ERROR: \(error.localizedDescription)") }

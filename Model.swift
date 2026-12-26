@@ -71,16 +71,22 @@ struct Snapshot {
     var chgRemainMin: Double?
     var dsgRemainMin: Double?
     var tempC: Double?
+    var batteryW: Double?            // DELTA 2: струм × напруга батареї, мінус = розряд. Видно й те, чого станція не показує (AC до ~20 Вт, сам інвертор)
+    var missingWh: Double?           // DELTA 2: скільки бракує до межі заряду
+    var usableWh: Double?            // DELTA 2: скільки ще можна віддати до межі розряду
+    var readsPorts = false           // порти прочитано (DELTA Pro і DELTA 2)
     var supportsControls = false     // лише DELTA Pro (legacy-команди): для інших моделей картка тільки читає
     var fetched = Date()             // коли хмара востаннє віддала НОВІ дані інвертора (див. keepingAge)
     var invFields = ""               // усі поля inv.* одним рядком: за ними видно, чи дані живі
 
     /// 🔑 Хмара EcoFlow відповідає «успішно» і застиглими даними: DELTA 2 26.12 віддавала ту саму мережу 209,6 В до 56 хв, хоча світла вже не було.
     /// У живих даних inv.* міняється щохвилини (напруги в мВ), тому незмінні поля = той самий старий знімок, і вік лишаємо старий.
+    /// Струм батареї стрибає між замірами (13…49 Вт за 40 с), тому поки дані свіжі, згладжуємо його.
     func keepingAge(of old: Snapshot?) -> Snapshot {
-        guard let old, !invFields.isEmpty, invFields == old.invFields else { return self }
+        guard let old else { return self }
         var s = self
-        s.fetched = old.fetched
+        if !invFields.isEmpty, invFields == old.invFields { s.fetched = old.fetched; s.batteryW = old.batteryW; return s }
+        if !old.stale, old.grid == grid, abs(old.dcInW - dcInW) < 30, let b = batteryW, let o = old.batteryW, abs(b - o) < 100 { s.batteryW = o * 0.7 + b * 0.3 }
         return s
     }
     var stale: Bool { Date().timeIntervalSince(fetched) > 300 }
@@ -92,7 +98,23 @@ struct Snapshot {
     /// Менше 20 Вт = власне споживання електроніки, не показуємо.
     var batteryTransferW: Double { supportsControls ? (totalOutW - loadOutW >= 20 ? totalOutW - loadOutW : 0) : 0 }
     /// «Вихід» у картці: без переливу між батареями (для інших моделей без змін).
-    var shownOutW: Double { batteryTransferW > 0 ? loadOutW : totalOutW }
+    /// DELTA 2 без мережі: усе, що йде з батареї й сонця, разом із власним споживанням станції.
+    var shownOutW: Double {
+        if batteryTransferW > 0 { return loadOutW }
+        if let b = batteryW, !grid { return max(totalOutW, dcInW - b) }
+        return totalOutW
+    }
+    /// Вихід узято з батареї, бо станція показує менше.
+    var outFromBattery: Bool { batteryW != nil && !grid && shownOutW >= totalOutW + 5 }
+    /// Запас часу: для DELTA 2 за реальною віддачею батареї (оцінка станції не бачить дрібного навантаження: 32 год замість ~24).
+    var remainMin: Double? {
+        if let b = batteryW, let wh = usableWh { return b < -5 ? wh / -b * 60 : nil }
+        return dsgRemainMin
+    }
+    var toFullMin: Double? {
+        if let b = batteryW, let wh = missingWh { return b > 5 ? wh / b * 60 : nil }
+        return chgRemainMin
+    }
     /// Сонце дає більше, ніж споживає станція (живе відмічається зеленим).
     var solarSurplus: Bool { dcInW >= 5 && dcInW > shownOutW }
     var grid: Bool { acInV > 50 }
@@ -110,6 +132,18 @@ struct SolarHistory {
     var wh: Double                                   // вироблено за період, Вт·год
     var points: [(t: Date, solar: Double, load: Double)]
     var volts: [(t: Date, v: Double, lo: Double, hi: Double)] = []   // напруга мережі по відрах: середня, мін, макс (лише відра, де мережа була)
+
+    /// Більший проміжок між точками = даних не було (3 відра, не менше 3 хв).
+    var gap: TimeInterval { max(180, now.timeIntervalSince(since) / 120 * 3) }
+    /// Споживання з номером відрізка: новий після кожного розриву.
+    var loadRuns: [(run: Int, t: Date, load: Double)] {
+        var run = 0, prev: Date?
+        return points.map { p in
+            if let q = prev, p.t.timeIntervalSince(q) > gap { run += 1 }
+            prev = p.t
+            return (run, p.t, p.load)
+        }
+    }
 
     static let hoursChoices: [Double] = [1, 6, 24, 72, 168, 720]
 
@@ -221,6 +255,13 @@ enum EcoFlowAPI {
         func i(_ k: String) -> Int? { number(f[k]).map { Int($0.rounded()) } }
         var s = Snapshot()
         s.invFields = f.keys.filter { $0.hasPrefix("inv.") }.sorted().map { "\($0)=\(f[$0]!)" }.joined(separator: "&")
+        func ports() {
+            s.dc12W = n("mppt.dcdc12vWatts"); s.carW = n("pd.carWatts")
+            s.usb1 = n("pd.usb1Watts"); s.usb2 = n("pd.usb2Watts")
+            s.qc1 = n("pd.qcUsb1Watts"); s.qc2 = n("pd.qcUsb2Watts")
+            s.c1 = n("pd.typec1Watts"); s.c2 = n("pd.typec2Watts")
+            s.readsPorts = true
+        }
         s.supportsControls = f["ems.f32LcdShowSoc"] != nil && f["inv.cfgSlowChgWatts"] != nil
         if s.supportsControls {
             s.soc = number(f["ems.f32LcdShowSoc"])
@@ -228,10 +269,7 @@ enum EcoFlowAPI {
             s.socSlave = number(f["bmsSlave1.soc"])
             s.acInW = n("inv.inputWatts"); s.dcInW = n("mppt.inWatts") / 10; s.panelV = n("mppt.inVol") / 10     // 🔑 mppt.inWatts у десятих частках вата (740 = 74 Вт)
             s.acInV = n("inv.acInVol") / 1000
-            s.acOutW = n("inv.outputWatts"); s.dc12W = n("mppt.dcdc12vWatts"); s.carW = n("pd.carWatts")
-            s.usb1 = n("pd.usb1Watts"); s.usb2 = n("pd.usb2Watts")
-            s.qc1 = n("pd.qcUsb1Watts"); s.qc2 = n("pd.qcUsb2Watts")
-            s.c1 = n("pd.typec1Watts"); s.c2 = n("pd.typec2Watts")
+            s.acOutW = n("inv.outputWatts"); ports()
             s.totalOutW = number(f["pd.wattsOutSum"]) ?? s.acOutW
             s.xboost = (i("inv.cfgAcXboost") ?? 0) == 1
             s.maxSoc = i("ems.maxChargeSoc"); s.minSoc = i("ems.minDsgSoc"); s.acChargeW = i("inv.cfgSlowChgWatts")
@@ -252,7 +290,7 @@ enum EcoFlowAPI {
                 if active > 0 { s.dsgRemainMin = m * all / active }
             }
         } else {
-            s.soc = first(["ems.f32LcdShowSoc", "bms_bmsStatus.f32ShowSoc", "bms_emsStatus.f32LcdShowSoc", "bms_bmsStatus.soc",
+            s.soc = first(["ems.f32LcdShowSoc", "bms_emsStatus.f32LcdShowSoc", "bms_bmsStatus.f32ShowSoc", "bms_bmsStatus.soc",
                            "pd.soc", "bmsMaster.soc", "bms_emsStatus.lcdShowSoc", "ems.lcdShowSoc"])
             s.acInW = first(["inv.inputWatts", "pd.wattsInSum"]) ?? 0
             s.acInV = n("inv.acInVol") / 1000        // DELTA 2: мВ, як у DELTA Pro (звірено 25.12.2026)
@@ -261,6 +299,18 @@ enum EcoFlowAPI {
             s.chgRemainMin = first(["ems.chgRemainTime", "bms_emsStatus.chgRemainTime", "pd.remainTime"])
             s.dsgRemainMin = first(["ems.dsgRemainTime", "bms_emsStatus.dsgRemainTime", "pd.remainTime"])
             s.tempC = first(["bmsMaster.temp", "bms_bmsStatus.temp", "inv.outTemp"])
+            if let a = number(f["bms_bmsStatus.amp"]), let v = number(f["bms_bmsStatus.vol"]), f["mppt.inWatts"] != nil {      // DELTA 2
+                s.batteryW = a * v / 1e6                                              // мА × мВ
+                s.dcInW = n("mppt.inWatts"); s.panelV = n("mppt.inVol") / 1000        // вати й мВ, не десяті частки, як у DELTA Pro
+                s.xboost = (i("inv.cfgAcXboost") ?? 0) == 1
+                s.maxSoc = i("bms_emsStatus.maxChargeSoc"); s.minSoc = i("bms_emsStatus.minDsgSoc")
+                ports()
+                if let full = number(f["bms_bmsStatus.fullCap"]), let soc = s.soc {   // мА·год × номінал 51,2 В
+                    let wh = full / 1000 * 51.2 / 100
+                    s.usableWh = max(0, soc - Double(s.minSoc ?? 0)) * wh
+                    s.missingWh = max(0, Double(s.maxSoc ?? 100) - soc) * wh
+                }
+            }
         }
         if s.soc == nil { throw EFError.msg(L.t("no charge level in the response (unsupported model?)", "у відповіді нема заряду (непідтримувана модель?)")) }
         return s

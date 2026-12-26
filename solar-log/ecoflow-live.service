@@ -1,0 +1,17 @@
+[Unit]
+Description=EcoFlow: MQTT-підписка, щоб хмара мала живі дані станцій
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rafttone
+Nice=10
+MemoryMax=128M
+WorkingDirectory=/home/rafttone/ajax
+ExecStart=/home/rafttone/ajax/.venv/bin/python /home/rafttone/ajax/ecoflow_live.py
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
