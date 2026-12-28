@@ -5,7 +5,7 @@
   ecoflow_solar_log.py --history HRS   віддати JSON для віджета Mac: точки (усереднені відра) + кВт·год за період
   ecoflow_solar_log.py --selftest
 
-Рядок: [unix_ts, сонце_Вт, мережа_Вт (inv.inputWatts), споживання_Вт (AC + порти), заряд_%, напруга_панелей_В (з 09.11), напруга_мережі_В (inv.acInVol/1000, з 10.11; у старих рядках нема)]. Застиглі дані хмари не пишемо.
+Рядок: [unix_ts, DC-вхід_Вт (сонце або авто, див. is_car), мережа_Вт (inv.inputWatts), споживання_Вт (AC + порти), заряд_%, напруга_панелей_В (з 09.11), напруга_мережі_В (inv.acInVol/1000, з 10.11; у старих рядках нема)]. Застиглі дані хмари не пишемо.
 """
 import json
 import sys
@@ -82,28 +82,37 @@ def append(row: list) -> None:
         tmp.replace(LOG)
 
 
+def is_car(row: list) -> bool:
+    """Авто йде в той самий роз'єм, що й панелі: бортова мережа 11–15 В, панелі 30+ В (та сама межа, що Snapshot.fromCar)."""
+    return row[1] > 0 and len(row) > 5 and 5 < row[5] < 16
+
+
 def history(hours: float, now: int | None = None, data: list | None = None) -> dict:
     rs = rows() if data is None else data
     # Pi без годинника на батарейці: після вимкнення станції стартує з часом у минулому, і «зараз» раніше за записи в журналі
     now = now or max([int(time.time()), *(r[0] for r in rs)])
     since = now - int(hours * 3600)
     data = sorted((r for r in rs if since <= r[0] <= now), key=lambda r: r[0])
-    wh = sum(a[1] * min(b[0] - a[0], MAX_GAP_S) / 3600 for a, b in zip(data, data[1:]))
+    wh = {False: 0.0, True: 0.0}                     # сонце, авто
+    for a, b in zip(data, data[1:]):
+        wh[is_car(a)] += a[1] * min(b[0] - a[0], MAX_GAP_S) / 3600
     bucket = max(60, int(hours * 3600 / MAX_POINTS))
     acc: dict = {}
     vol: dict = {}
-    for ts, sol, grid, out, soc, *rest in data:       # rest: напруга панелей, мережі (у нових рядках)
+    for row in data:
+        ts, dc, grid, out, soc, *rest = row           # rest: напруга панелей, мережі (у нових рядках)
+        sol, car = (0, dc) if is_car(row) else (dc, 0)
         k = ts // bucket * bucket
-        acc.setdefault(k, []).append((sol, out, grid, soc))
+        acc.setdefault(k, []).append((sol, out, grid, soc, car))
         if len(rest) > 1 and rest[1] > 50:            # мережа є; відключення в середнє не тягнемо
             vol.setdefault(k, []).append(rest[1])
     pts = []
     for k, v in sorted(acc.items()):
         av = vol.get(k, [])                            # без мережі у відрі: 0, 0, 0
-        pts.append([k + bucket // 2] + [round(sum(c) / len(v), 1) for c in zip(*v)]
-                   + ([round(sum(av) / len(av), 1), min(av), max(av)] if av else [0, 0, 0]))
-    # точка: [ts, сонце, споживання, мережа_Вт, заряд, мережа_В середня, мін, макс]
-    return {"since": since, "now": now, "bucket": bucket, "wh": round(wh), "points": pts}
+        *mean, car = [round(sum(c) / len(v), 1) for c in zip(*v)]
+        pts.append([k + bucket // 2] + mean + ([round(sum(av) / len(av), 1), min(av), max(av)] if av else [0, 0, 0]) + [car])
+    # точка: [ts, сонце, споживання, мережа_Вт, заряд, мережа_В середня, мін, макс, авто_Вт]
+    return {"since": since, "now": now, "bucket": bucket, "wh": round(wh[False]), "car_wh": round(wh[True]), "points": pts}
 
 
 def selftest() -> None:
@@ -116,8 +125,11 @@ def selftest() -> None:
     mixed = history(1, now=1000 + 3600, data=[[1000, 600, 0, 0, 0], [1060, 600, 0, 0, 0, 104.5]])
     assert mixed["wh"] == 10, mixed                                         # старі (5) і нові (6 полів) рядки разом
     v = history(1, now=1000 + 3600, data=[[1020, 0, 800, 0, 0, 0, 220.0], [1050, 0, 800, 0, 0, 0, 180.0], [1070, 0, 0, 0, 0, 0, 0]])
-    assert v["points"][0][5:] == [200.0, 180.0, 220.0], v                    # відключення (0 В) не тягне середнє вниз
-    assert mixed["points"][0][5:] == [0, 0, 0], mixed                        # старі рядки без напруги мережі
+    assert v["points"][0][5:8] == [200.0, 180.0, 220.0], v                    # відключення (0 В) не тягне середнє вниз
+    assert mixed["points"][0][5:8] == [0, 0, 0], mixed                        # старі рядки без напруги мережі
+    auto = history(1, now=1000 + 3600, data=[[1000, 120, 0, 0, 0, 14.3, 0], [1060, 120, 0, 0, 0, 14.3, 0], [1120, 600, 0, 0, 0, 36.0, 0], [1180, 0, 0, 0, 0, 1.5, 0]])
+    assert (auto["wh"], auto["car_wh"]) == (10, 4), auto                      # авто не йде в сонячну енергію
+    assert [(p[1], p[8]) for p in auto["points"]] == [(0, 120), (0, 120), (600, 0), (0, 0)], auto
     late = history(1, now=1000 + 3600, data=[[1600, 600, 0, 0, 0], [1000, 600, 0, 0, 0], [9000, 600, 0, 0, 0]])
     assert late["wh"] == 30 and len(late["points"]) == 2, late             # не по порядку і «з майбутнього»
     d2 = {"bms_emsStatus.f32LcdShowSoc": "98.2", "bms_bmsStatus.amp": "-900", "bms_bmsStatus.vol": "52000", "pd.carWatts": "5",

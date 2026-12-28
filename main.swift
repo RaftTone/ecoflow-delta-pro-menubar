@@ -133,7 +133,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard let b = it.button else { continue }
             let s = model.snaps[sn] ?? (sn == "_none" ? model.snap : nil)
             b.image = Look.battery(soc: s?.soc, bolt: s.map { $0.netCharging && !$0.stale } ?? false)
-            let sun = s?.dcInW ?? 0                                  // ват від сонця поруч із кільцем, лише число
+            let sun = s?.dcInW ?? 0                                  // ват від сонця чи авто поруч із кільцем, лише число
             let green = s?.solarSurplus ?? false
             let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
             let t = NSMutableAttributedString(string: sun >= 5 ? " \(Int(sun.rounded()))W" : "", attributes: [
@@ -204,6 +204,13 @@ func renderCards(to dir: URL) {
     let cases: [(String, Model)] = [("d2-blackout", delta2([:])),
                                     ("d2-solar", delta2(["mppt.inWatts": 180, "mppt.inVol": 38400, "bms_bmsStatus.amp": 2600])),
                                     ("d2-mains", delta2(["bms_emsStatus.f32LcdShowSoc": 99.8, "inv.acInVol": 216400, "bms_bmsStatus.amp": -255])),
+                                    ("d2-car", {
+                                        let m = delta2(["mppt.inWatts": 114, "mppt.inVol": 14320, "bms_bmsStatus.amp": 0, "pd.wattsOutSum": 114, "inv.outputWatts": 94])
+                                        m.solar!.points = m.solar!.points.map { ($0.t, 0, $0.load) }
+                                        m.solar!.car = m.solar!.points.suffix(18).map { ($0.t, 114) }
+                                        m.solar!.wh = 0; m.solar!.carWh = 34
+                                        return m
+                                    }()),
                                     ("d2-stale", delta2([:], age: 4300)),
                                     ("blackout", fake(soc: 73, grid: false, dirty: false)),
                                     ("grid", fake(soc: 34, grid: true, dirty: false)),
@@ -275,6 +282,10 @@ if args.contains("--selftest") {
     precondition(d2.shownOutW == 40 && d2.outFromBattery && abs(d2.remainMin! - 768) < 1, "DELTA 2: 800 мА × 50 В = 40 Вт, 512 Вт·год / 40 Вт = 12,8 год")
     raw["mppt.inWatts"] = 100
     precondition(try! EcoFlowAPI.parse(raw).shownOutW == 140, "сонце 100 + батарея 40")
+    let car = try! EcoFlowAPI.parse(raw.merging(["mppt.inWatts": 114, "mppt.inVol": 14320]) { $1 })
+    precondition(car.fromCar && car.solarW == 0 && car.externalInW == 114 && !car.solarSurplus, "14,3 В = авто, не сонце")
+    let sun = try! EcoFlowAPI.parse(raw.merging(["mppt.inWatts": 114, "mppt.inVol": 36000]) { $1 })
+    precondition(!sun.fromCar && sun.solarW == 114, "36 В = панелі")
     raw["inv.acInVol"] = 216000; raw["bms_bmsStatus.amp"] = -250
     precondition(try! EcoFlowAPI.parse(raw).shownOutW == 5, "на мережі показуємо те, що каже станція")
     let t0 = Date(timeIntervalSince1970: 0)
@@ -297,7 +308,7 @@ if args.contains("--once") {
             for d in list {
                 do {
                     let s = try await EcoFlowAPI.fetch(cfg, sn: d.sn)
-                    print("\(d.name) [\(d.sn.prefix(4))…] soc=\(s.soc ?? -1) batteries=\(s.socMaster ?? -1)/\(s.socSlave ?? -1) INPUT=\(s.externalInW) (grid \(s.acInW), solar/DC \(s.dcInW)) OUTPUT=\(s.shownOutW) (+battery \(s.batteryTransferW)) AC=\(s.acOutW) | controls=\(s.supportsControls) limits \(s.minSoc ?? -1)…\(s.maxSoc ?? -1)% speed \(s.acChargeW ?? -1) W | remaining \(s.remainMin.map { String(Int($0)) } ?? "–") min | battery \(s.batteryW.map { String(format: "%.1f", $0) } ?? "–") W, grid \(s.acInV) V, panels \(s.panelV) V")
+                    print("\(d.name) [\(d.sn.prefix(4))…] soc=\(s.soc ?? -1) batteries=\(s.socMaster ?? -1)/\(s.socSlave ?? -1) INPUT=\(s.externalInW) (grid \(s.acInW), \(s.fromCar ? "car" : "solar") \(s.dcInW)) OUTPUT=\(s.shownOutW) (+battery \(s.batteryTransferW)) AC=\(s.acOutW) | controls=\(s.supportsControls) limits \(s.minSoc ?? -1)…\(s.maxSoc ?? -1)% speed \(s.acChargeW ?? -1) W | remaining \(s.remainMin.map { String(Int($0)) } ?? "–") min | battery \(s.batteryW.map { String(format: "%.1f", $0) } ?? "–") W, grid \(s.acInV) V, panels \(s.panelV) V")
                 } catch { print("\(d.name): ERROR \(error.localizedDescription)") }
             }
         } catch { print("ERROR: \(error.localizedDescription)") }

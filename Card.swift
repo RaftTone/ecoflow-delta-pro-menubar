@@ -148,6 +148,7 @@ private struct SolarTile: View {
     @ObservedObject var model: Model
     let nowW: Double
     let nowV: Double
+    let carW: Double
     let surplus: Bool
     var stale = false
     @State private var hoverT: Date?                       // час під курсором на графіку
@@ -175,12 +176,21 @@ private struct SolarTile: View {
                         Text(verbatim: stale ? "" : "\(Int(nowV.rounded())) " + L.t("V", "В")).font(.system(size: 12, weight: .medium, design: .rounded)).monospacedDigit().foregroundStyle(.secondary)
                         Spacer()
                         if let wh = model.solar?.wh {
-                            Text(verbatim: wh >= 1000 ? String(format: "%.1f ", wh / 1000) + L.t("kWh", "кВт·год") : "\(Int(wh.rounded())) " + L.t("Wh", "Вт·год"))
+                            Text(verbatim: energy(wh))
                                 .font(.system(size: 11)).foregroundStyle(.secondary)
                         }
                     }
                 }
                 chart.frame(height: 78)
+                if let s = model.solar, carW > 0 || !s.car.isEmpty {
+                    HStack(spacing: 5) {
+                        Circle().fill(Color.efBlue).frame(width: 6, height: 6)
+                        Text(L.t("Car", "Авто")).font(.system(size: 11, weight: .medium))
+                        if carW > 0, !stale { Text(verbatim: "\(Int(carW.rounded())) \(L.w)").font(.system(size: 11, weight: .semibold, design: .rounded)).monospacedDigit() }
+                        Spacer()
+                        Text(verbatim: energy(s.carWh)).font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                }
                 HStack(spacing: 4) {
                     ForEach(Array(SolarHistory.hoursChoices.enumerated()), id: \.offset) { i, h in
                         Chip(title: title[i], filled: model.solarHours == h, tint: .efOrange, small: true) { model.solarHours = h }
@@ -195,6 +205,10 @@ private struct SolarTile: View {
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
             }
         }
+    }
+
+    private func energy(_ wh: Double) -> String {
+        wh >= 1000 ? String(format: "%.1f ", wh / 1000) + L.t("kWh", "кВт·год") : "\(Int(wh.rounded())) " + L.t("Wh", "Вт·год")
     }
 
     /// Криву сонця ріжемо на відрізки: зелений, де сонце більше за споживання, жовтий інакше. На перетині додаємо точку, щоб колір мінявся без стрибка.
@@ -223,7 +237,7 @@ private struct SolarTile: View {
 
     @ViewBuilder private var chart: some View {
         if let s = model.solar {
-            let top = max(100, (s.points.flatMap { [$0.solar, $0.load] }.max() ?? 0) * 1.1)
+            let top = max(100, (s.points.flatMap { [$0.solar, $0.load] } + s.car.map(\.w) + [0]).max()! * 1.1)
             Chart {
                 ForEach(Array(SolarTile.runs(s.points, gap: s.gap).enumerated()), id: \.offset) { i, run in
                     let c = run.green ? Color.efGreen : Color.efOrange
@@ -231,6 +245,16 @@ private struct SolarTile: View {
                         AreaMark(x: .value("t", p.t), yStart: .value("0", 0), yEnd: .value("W", p.w), series: .value("run", "sun\(i)"))
                             .foregroundStyle(LinearGradient(colors: [c.opacity(0.55), c.opacity(0.05)], startPoint: .top, endPoint: .bottom))
                         LineMark(x: .value("t", p.t), y: .value("W", p.w), series: .value("run", "sun\(i)")).foregroundStyle(c)
+                    }
+                }
+                ForEach(Array(SolarTile.runs(s.car.map { ($0.t, $0.w, 0) }, gap: s.gap).enumerated()), id: \.offset) { i, run in      // авто: окремим кольором
+                    ForEach(Array(run.pts.enumerated()), id: \.offset) { _, p in
+                        AreaMark(x: .value("t", p.t), yStart: .value("0", 0), yEnd: .value("W", p.w), series: .value("run", "car\(i)"))
+                            .foregroundStyle(Color.efBlue.opacity(0.35))
+                        LineMark(x: .value("t", p.t), y: .value("W", p.w), series: .value("run", "car\(i)")).foregroundStyle(Color.efBlue)
+                    }
+                    if run.pts.count == 1, let p = run.pts.first {                 // одна точка лінії не дає
+                        PointMark(x: .value("t", p.t), y: .value("W", p.w)).symbolSize(12).foregroundStyle(Color.efBlue)
                     }
                 }
                 ForEach(Array(s.loadRuns.enumerated()), id: \.offset) { _, p in          // споживання станції, пунктиром
@@ -399,7 +423,7 @@ struct CardView: View {
                            pending: model.dirty, enabled: !model.busy, showLimits: s.supportsControls)
                 flows(s).opacity(s.stale ? 0.4 : 1)
                 if model.solarHost != nil || model.solar != nil {
-                    SolarTile(model: model, nowW: s.dcInW, nowV: s.panelV, surplus: s.solarSurplus, stale: s.stale)
+                    SolarTile(model: model, nowW: s.solarW, nowV: s.fromCar ? 0 : s.panelV, carW: s.fromCar ? s.dcInW : 0, surplus: s.solarSurplus, stale: s.stale)
                     GridTile(model: model, s: s)
                 }
                 if s.supportsControls {
@@ -540,7 +564,7 @@ struct CardView: View {
         if s.charging {
             var parts: [String] = []
             if s.acInW > 5 { parts.append(L.t("grid", "мережа")) }
-            if s.dcInW > 5 { parts.append(L.t("solar", "сонце")) }
+            if s.dcInW > 5 { parts.append(s.fromCar ? L.t("car", "авто") + " \(String(format: "%.1f", s.panelV)) " + L.t("V", "В") : L.t("solar", "сонце")) }
             return parts.joined(separator: " + ")
         }
         if s.stale { return "" }                 // за старими даними не можна казати, чи є світло

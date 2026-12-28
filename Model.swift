@@ -55,7 +55,7 @@ struct Snapshot {
     var socMaster: Double?
     var socSlave: Double?
     var acInW = 0.0                  // inv.inputWatts: мережа
-    var dcInW = 0.0                  // mppt.inWatts: DC-вхід = сонячні панелі
+    var dcInW = 0.0                  // mppt.inWatts: DC-вхід = сонячні панелі або авто (див. fromCar)
     var panelV = 0.0                 // mppt.inVol/10: напруга гілки панелей (0 Вт при ~100 В = станція не бере)
     var acInV = 0.0                  // inv.acInVol/1000: напруга мережі на вході
     var acOutW = 0.0                 // inv.outputWatts
@@ -92,6 +92,10 @@ struct Snapshot {
     }
     var stale: Bool { Date().timeIntervalSince(fetched) > 300 }
 
+    /// 🔑 Панелі й авто йдуть в один роз'єм. Бортова мережа дає 11–15 В, панелі на 30+ В, тому розрізняємо за напругою:
+    /// mppt.chgType не годиться, відкриті джерела тлумачать його код 1 по-різному. Та сама межа в solar-log (is_car).
+    var fromCar: Bool { dcInW > 0 && panelV > 5 && panelV < 16 }
+    var solarW: Double { fromCar ? 0 : dcInW }
     var externalInW: Double { acInW + dcInW }
     /// Те, що реально віддається споживачам (AC і порти).
     var loadOutW: Double { acOutW + dc12W + carW + usb1 + usb2 + qc1 + qc2 + c1 + c2 }
@@ -117,7 +121,7 @@ struct Snapshot {
         return chgRemainMin
     }
     /// Сонце дає більше, ніж споживає станція (живе відмічається зеленим).
-    var solarSurplus: Bool { dcInW >= 5 && dcInW > shownOutW }
+    var solarSurplus: Bool { solarW >= 5 && solarW > shownOutW }
     var grid: Bool { acInV > 50 }
     /// Мережа поза 230 В ±10% (207…253): підсвічуємо жовтим.
     var gridVBad: Bool { grid && (acInV < 207 || acInV > 253) }
@@ -146,6 +150,9 @@ struct SolarHistory {
         }
     }
 
+    var car: [(t: Date, w: Double)] = []             // зарядка від авто: лише відра, де вона була
+    var carWh = 0.0
+
     static let hoursChoices: [Double] = [1, 6, 24, 72, 168, 720]
 
     /// `host` = запис із ~/.ssh/config (ключі без пароля). Скрипт лежить у ~/ajax на сервері.
@@ -170,7 +177,9 @@ struct SolarHistory {
                     since: Date(timeIntervalSince1970: since), now: Date(timeIntervalSince1970: now),
                     wh: (o["wh"] as? Double) ?? 0,
                     points: pts.compactMap { $0.count >= 3 ? (Date(timeIntervalSince1970: $0[0]), $0[1], $0[2]) : nil },
-                    volts: pts.compactMap { $0.count >= 8 && $0[5] > 0 ? (Date(timeIntervalSince1970: $0[0]), $0[5], $0[6], $0[7]) : nil }))
+                    volts: pts.compactMap { $0.count >= 8 && $0[5] > 0 ? (Date(timeIntervalSince1970: $0[0]), $0[5], $0[6], $0[7]) : nil },
+                    car: pts.compactMap { $0.count >= 9 && $0[8] > 0 ? (Date(timeIntervalSince1970: $0[0]), $0[8]) : nil },
+                    carWh: (o["car_wh"] as? Double) ?? 0))
             }
         }
     }
