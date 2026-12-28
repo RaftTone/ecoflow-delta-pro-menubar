@@ -11,7 +11,7 @@ BUNDLE_ID="ua.rafttone.ecoflowbar"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 mkdir -p build
-swiftc -O -swift-version 5 -framework AppKit -framework SwiftUI main.swift Model.swift Card.swift Look.swift L10n.swift -o build/EcoFlowBar
+swiftc -O -swift-version 5 -framework AppKit -framework SwiftUI main.swift Model.swift Live.swift Card.swift Look.swift L10n.swift -o build/EcoFlowBar
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"

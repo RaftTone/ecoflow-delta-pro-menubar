@@ -9,6 +9,7 @@
 
 import AppKit
 import CryptoKit
+import Network
 
 // MARK: - Конфіг із Keychain
 
@@ -233,6 +234,16 @@ enum EcoFlowAPI {
             let name = (d["deviceName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (product.isEmpty ? "EcoFlow" : product)
             return Device(sn: sn, name: name, online: "\(d["online"] ?? 1)" != "0", product: product)
         }
+    }
+
+    /// Доступ до MQTT-брокера для LiveFeed.
+    static func certification(_ cfg: EFConfig) async throws -> (host: String, port: NWEndpoint.Port, account: String, password: String) {
+        var req = URLRequest(url: URL(string: cfg.host + "/iot-open/sign/certification")!, timeoutInterval: 20)
+        for (k, v) in signedHeaders(cfg, fields: [:]) { req.setValue(v, forHTTPHeaderField: k) }
+        let (data, _) = try await URLSession.shared.data(for: req)
+        guard let d = try decode(data)["data"] as? [String: Any], let host = d["url"] as? String, let port = NWEndpoint.Port("\(d["port"] ?? "")"),
+              let acc = d["certificateAccount"] as? String, let pw = d["certificatePassword"] as? String else { throw EFError.msg("no MQTT access in the response") }
+        return (host, port, acc, pw)
     }
 
     static func fetch(_ cfg: EFConfig, sn: String) async throws -> Snapshot {

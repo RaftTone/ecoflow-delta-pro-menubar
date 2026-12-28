@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 VERSION="${1:-1.0.0}"
-SRC="main.swift Model.swift Card.swift Look.swift L10n.swift"
+SRC="main.swift Model.swift Live.swift Card.swift Look.swift L10n.swift"
 OUT="dist"
 APP="$OUT/EcoFlowBar.app"
 

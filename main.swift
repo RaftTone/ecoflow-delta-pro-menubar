@@ -28,6 +28,14 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.delegate = self
         redraw()
         refreshNow()
+        Task.detached { [weak self] in
+            await LiveFeed().run {                         // станція ожила: за кілька секунд хмара має повний знімок
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    self?.refreshNow()
+                }
+            }
+        }
         if CommandLine.arguments.contains("--open-popup") {                         // для перевірки без миші
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
                 guard let self = self, let b = self.items.values.first?.button else { return }
@@ -272,6 +280,8 @@ if args.contains("--selftest") {
     let t0 = Date(timeIntervalSince1970: 0)
     let h = SolarHistory(since: t0, now: t0.addingTimeInterval(3600), wh: 0, points: [0, 60, 1200, 1260].map { (t0.addingTimeInterval($0), 10, 5) })
     precondition(h.loadRuns.map(\.run) == [0, 0, 1, 1], "розрив 19 хв рве лінію")
+    precondition(LiveFeed.packet(0x30, Data(count: 200)).prefix(3) == Data([0x30, 0xC8, 1]) && LiveFeed.packet(0xC0) == Data([0xC0, 0]), "довжина пакета MQTT")
+    precondition(LiveFeed.text("MQTT") == Data([0, 4, 77, 81, 84, 84]))
     print("selftest ok")
     exit(0)
 }
