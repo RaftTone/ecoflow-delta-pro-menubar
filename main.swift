@@ -14,7 +14,7 @@ import SwiftUI
 
 @MainActor
 final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
-    var items: [String: NSStatusItem] = [:]       // за серійником: по одному елементу на закріплений пристрій
+    var item: NSStatusItem!                        // один на всі закріплені станції: кільця поруч, картка спільна
     let model = Model()
     let popover = NSPopover()
     var timer: Timer?
@@ -26,6 +26,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.contentViewController = host
         popover.behavior = .transient
         popover.delegate = self
+        makeItem()
         redraw()
         refreshNow()
         Task.detached { [weak self] in
@@ -38,33 +39,20 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         if CommandLine.arguments.contains("--open-popup") {                         // для перевірки без миші
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-                guard let self = self, let b = self.items.values.first?.button else { return }
+                guard let self = self, let b = self.item.button else { return }
                 self.model.syncEdits()
                 self.popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
             }
         }
     }
 
-    /// Елементи менюбару = закріплені пристрої (або лише обраний). Зайві знімаємо, потрібні створюємо.
-    func syncItems() {
-        let want = model.menubarSNs.isEmpty ? ["_none"] : model.menubarSNs
-        for sn in items.keys where !want.contains(sn) {
-            NSStatusBar.system.removeStatusItem(items[sn]!)
-            items[sn] = nil
-        }
-        for (idx, sn) in want.enumerated() where items[sn] == nil {
-            let it = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-            // Перший елемент лишає стару назву, щоб macOS пам'ятала його місце; без autosaveName macOS 26 лишає «привидів» Item-N.
-            it.autosaveName = idx == 0 ? "ua.rafttone.ecoflowbar" : "ua.rafttone.ecoflowbar.\(sn)"
-            if let b = it.button {
-                b.imagePosition = .imageOnly
-                b.target = self
-                b.action = #selector(clicked(_:))
-                b.sendAction(on: [.leftMouseUp, .rightMouseUp])
-                b.identifier = NSUserInterfaceItemIdentifier(sn)
-            }
-            items[sn] = it
-        }
+    func makeItem() {
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.autosaveName = "ua.rafttone.ecoflowbar"          // щоб macOS пам'ятала місце
+        guard let b = item.button else { return }
+        b.target = self
+        b.action = #selector(clicked(_:))
+        b.sendAction(on: [.leftMouseUp, .rightMouseUp])
     }
 
     @objc func clicked(_ sender: NSStatusBarButton) {
@@ -96,14 +84,11 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 m.addItem(.separator())
             }
             m.addItem(NSMenuItem(title: L.t("Quit", "Вийти"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-            if let it = items.values.first(where: { $0.button === sender }) {
-                it.menu = m
-                sender.performClick(nil)
-                it.menu = nil
-            }
+            item.menu = m
+            sender.performClick(nil)
+            item.menu = nil
             return
         }
-        if let sn = sender.identifier?.rawValue, sn != "_none" { model.select(sn) }   // клік по елементу обирає його пристрій
         if popover.isShown {
             popover.performClose(nil)
         } else {
@@ -145,26 +130,28 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func redraw() {
-        syncItems()
-        for (sn, it) in items {
-            guard let b = it.button else { continue }
-            let s = model.snaps[sn] ?? (sn == "_none" ? model.snap : nil)
-            b.image = Look.battery(soc: s?.soc, bolt: s.map { $0.netCharging && !$0.stale } ?? false)
-            let sun = s?.dcInW ?? 0                                  // ват від сонця чи авто поруч із кільцем, лише число
-            let green = s?.solarSurplus ?? false
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            let t = NSMutableAttributedString(string: sun >= 5 ? " \(Int(sun.rounded()))W" : "", attributes: [
-                .font: font, .foregroundColor: green ? NSColor.systemGreen : NSColor.labelColor])
-            if let s, !s.stale, s.grid, s.acInW > 5 {                          // заряд від мережі: напруга входу, жовта поза 207…253 В
-                t.append(NSAttributedString(string: " \(Int(s.acInV.rounded()))V", attributes: [
-                    .font: font, .foregroundColor: s.gridVBad ? NSColor.systemOrange : NSColor.labelColor]))
-            }
-            b.attributedTitle = t
-            b.imagePosition = t.length > 0 ? .imageLeft : .imageOnly
-            let name = model.devices.first { $0.sn == sn }?.name ?? "EcoFlow"
-            b.toolTip = s?.soc.map { "\(name): \(Int($0.rounded()))%" } ?? "\(name): " + L.t("no data", "даних нема")
-            b.appearsDisabled = s?.stale ?? true     // застарілі дані = притемнено
+        guard let b = item.button else { return }
+        let shown = model.menubarSNs.map { sn in (name: model.devices.first { $0.sn == sn }?.name ?? "EcoFlow", snap: model.snaps[sn]) }
+        let snaps = shown.compactMap(\.snap)
+        b.image = Look.rings(shown.isEmpty ? [(nil, false, true)] : shown.map { d in
+            (d.snap?.soc, d.snap.map { $0.netCharging && !$0.stale } ?? false, d.snap?.stale ?? true)      // застарілі дані = притемнене кільце
+        })
+        let sun = snaps.map(\.dcInW).reduce(0, +)                  // ват від сонця чи авто поруч із кільцями, лише число
+        let green = snaps.contains { $0.solarSurplus }
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        let t = NSMutableAttributedString(string: sun >= 5 ? " \(Int(sun.rounded()))W" : "", attributes: [
+            .font: font, .foregroundColor: green ? NSColor.systemGreen : NSColor.labelColor])
+        // заряд від мережі: напруга входу (найнижча зі станцій), жовта поза 207…253 В
+        if let s = snaps.filter({ !$0.stale && $0.grid && $0.acInW > 5 }).min(by: { $0.acInV < $1.acInV }) {
+            t.append(NSAttributedString(string: " \(Int(s.acInV.rounded()))V", attributes: [
+                .font: font, .foregroundColor: s.gridVBad ? NSColor.systemOrange : NSColor.labelColor]))
         }
+        b.attributedTitle = t
+        b.imagePosition = t.length > 0 ? .imageLeft : .imageOnly
+        b.toolTip = shown.isEmpty ? "EcoFlow: " + L.t("no data", "даних нема") : shown.map { d in
+            "\(d.name): " + (d.snap?.soc.map { "\(Int($0.rounded()))%" } ?? L.t("no data", "даних нема"))
+        }.joined(separator: "\n")
+        b.appearsDisabled = false
     }
 }
 

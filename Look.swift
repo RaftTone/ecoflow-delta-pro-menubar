@@ -126,6 +126,23 @@ enum Look {
         return img
     }
 
+    /// Кільця кількох станцій в одній шаблонній іконці; dim = дані застаріли.
+    static func rings(_ list: [(soc: Double?, bolt: Bool, dim: Bool)]) -> NSImage {
+        let gap: CGFloat = 5
+        let imgs = list.map { battery(soc: $0.soc, bolt: $0.bolt) }
+        let w = imgs.map(\.size.width).reduce(0, +) + gap * CGFloat(max(0, imgs.count - 1))
+        let out = NSImage(size: NSSize(width: w, height: ringD), flipped: false) { _ in
+            var x: CGFloat = 0
+            for (im, d) in zip(imgs, list) {
+                im.draw(in: NSRect(origin: NSPoint(x: x, y: 0), size: im.size), from: .zero, operation: .sourceOver, fraction: d.dim ? 0.45 : 1)
+                x += im.size.width + gap
+            }
+            return true
+        }
+        out.isTemplate = true
+        return out
+    }
+
     static func titleFont() -> NSFont {
         let base = NSFont.systemFont(ofSize: 12, weight: .semibold)
         if let d = base.fontDescriptor.withDesign(.rounded), let f = NSFont(descriptor: d, size: 12) { return f }
