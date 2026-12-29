@@ -466,7 +466,7 @@ struct CardView: View {
                 let pct = model.snaps[d.sn]?.soc.map { "\(Int($0.rounded()))%" } ?? "–"
                 HStack(spacing: 5) {
                     Circle().fill(d.online ? Color.efGreen : Color.secondary.opacity(0.5)).frame(width: 5, height: 5)
-                    Text(d.name).font(.system(size: 11, weight: on ? .semibold : .regular)).lineLimit(1)
+                    Text(d.name).font(.system(size: 11, weight: on ? .semibold : .regular)).lineLimit(1).minimumScaleFactor(0.8)
                     Spacer(minLength: 2)
                     Text(verbatim: pct).font(.system(size: 11, weight: .semibold, design: .rounded)).foregroundStyle(on ? Color.efGreen : Color.secondary)
                 }

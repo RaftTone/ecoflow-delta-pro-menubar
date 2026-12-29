@@ -352,7 +352,8 @@ enum EcoFlowAPI {
 
 @MainActor
 final class Model: ObservableObject {
-    @Published var devices: [Device] = []
+    @Published var allDevices: [Device] = []        // увесь акаунт, разом із прихованими
+    @Published var devices: [Device] = []           // без прихованих: лише їх опитуємо й показуємо
     @Published var snaps: [String: Snapshot] = [:]
     @Published var selectedSN: String?
     @Published var error: String?
@@ -383,6 +384,26 @@ final class Model: ObservableObject {
         get { defaults.stringArray(forKey: "pinnedSNs") ?? [] }
         set { defaults.set(newValue, forKey: "pinnedSNs") }
     }
+    /// Приховані станції (наприклад, у ремонті): правий клік → «Показувати станції».
+    var hidden: [String] {
+        get { defaults.stringArray(forKey: "hiddenSNs") ?? [] }
+        set { defaults.set(newValue, forKey: "hiddenSNs"); showVisible() }
+    }
+
+    /// Якщо приховано всі (станцію прибрали з акаунта), показуємо все: порожня картка гірша.
+    static func visible(_ all: [Device], hidden: [String]) -> [Device] {
+        let live = all.filter { !hidden.contains($0.sn) }
+        return live.isEmpty ? all : live
+    }
+
+    private func showVisible() { devices = Self.visible(allDevices, hidden: hidden) }
+
+    func toggleHidden(_ sn: String) {
+        guard !busy else { return }
+        if let i = hidden.firstIndex(of: sn) { hidden.remove(at: i) } else if devices.count > 1 { hidden.append(sn) }
+        if !devices.contains(where: { $0.sn == selectedSN }), let d = devices.first { select(d.sn) }
+    }
+
     var menubarSNs: [String] {
         let live = pinned.filter { sn in devices.contains { $0.sn == sn } }
         return live.isEmpty ? [selectedSN].compactMap { $0 } : live
@@ -453,12 +474,12 @@ final class Model: ObservableObject {
         if devices.isEmpty || Date().timeIntervalSince(devicesFetched) > 600 {
             do {
                 let list = Array(try await EcoFlowAPI.devices(cfg).prefix(Model.maxDevices))
-                if !list.isEmpty { devices = list; devicesFetched = Date() }
+                if !list.isEmpty { allDevices = list; showVisible(); devicesFetched = Date() }
             } catch {
-                if devices.isEmpty, let sn = cfg.sn { devices = [Device(sn: sn, name: "EcoFlow", online: true, product: "")] }
+                if devices.isEmpty, let sn = selectedSN ?? cfg.sn { devices = [Device(sn: sn, name: "EcoFlow", online: true, product: "")] }
                 else if devices.isEmpty { self.error = error.localizedDescription; return false }
             }
-            if devices.isEmpty, let sn = cfg.sn { devices = [Device(sn: sn, name: "EcoFlow", online: true, product: "")] }
+            if devices.isEmpty, let sn = selectedSN ?? cfg.sn { devices = [Device(sn: sn, name: "EcoFlow", online: true, product: "")] }
         }
         if selectedSN == nil || !devices.contains(where: { $0.sn == selectedSN }) {
             selectedSN = (cfg.sn.flatMap { s in devices.first { $0.sn == s }?.sn }) ?? devices.first?.sn
@@ -478,7 +499,13 @@ final class Model: ObservableObject {
         }
         for (sn, r) in results {
             switch r {
-            case .success(let s): snaps[sn] = s.keepingAge(of: snaps[sn])
+            case .success(let s):
+                // список станцій часом каже «офлайн» про живу (29.12.2026); нові дані надійніші за цей прапорець
+                if let old = snaps[sn], old.invFields != s.invFields, let i = allDevices.firstIndex(where: { $0.sn == sn }), !allDevices[i].online {
+                    allDevices[i].online = true
+                    showVisible()
+                }
+                snaps[sn] = s.keepingAge(of: snaps[sn])
             case .failure(let e): if sn == selectedSN { firstError = e.localizedDescription }
             }
         }

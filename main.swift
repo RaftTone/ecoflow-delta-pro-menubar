@@ -72,7 +72,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let m = NSMenu()
             let r = NSMenuItem(title: L.t("Refresh", "Оновити"), action: #selector(menuRefresh), keyEquivalent: "r"); r.target = self
             m.addItem(r)
-            if model.devices.count > 1 {
+            if model.allDevices.count > 1 {
                 m.addItem(.separator())
                 let head = NSMenuItem(title: L.t("Show in menu bar", "Показувати в менюбарі"), action: nil, keyEquivalent: ""); head.isEnabled = false
                 m.addItem(head)
@@ -81,6 +81,16 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     it.target = self
                     it.representedObject = d.sn
                     it.state = model.menubarSNs.contains(d.sn) ? .on : .off
+                    m.addItem(it)
+                }
+                m.addItem(.separator())
+                let shown = NSMenuItem(title: L.t("Show stations", "Показувати станції"), action: nil, keyEquivalent: ""); shown.isEnabled = false
+                m.addItem(shown)
+                for d in model.allDevices {
+                    let it = NSMenuItem(title: d.name, action: #selector(toggleHidden(_:)), keyEquivalent: "")
+                    it.target = self
+                    it.representedObject = d.sn
+                    it.state = model.devices.contains(d) ? .on : .off
                     m.addItem(it)
                 }
                 m.addItem(.separator())
@@ -110,6 +120,13 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let sn = sender.representedObject as? String else { return }
         model.togglePinned(sn)
         redraw()
+    }
+
+    @objc func toggleHidden(_ sender: NSMenuItem) {
+        guard let sn = sender.representedObject as? String else { return }
+        model.toggleHidden(sn)
+        redraw()
+        refreshNow()
     }
 
     func schedule(_ seconds: TimeInterval) {
@@ -293,6 +310,11 @@ if args.contains("--selftest") {
     precondition(h.loadRuns.map(\.run) == [0, 0, 1, 1], "розрив 19 хв рве лінію")
     precondition(LiveFeed.packet(0x30, Data(count: 200)).prefix(3) == Data([0x30, 0xC8, 1]) && LiveFeed.packet(0xC0) == Data([0xC0, 0]), "довжина пакета MQTT")
     precondition(LiveFeed.text("MQTT") == Data([0, 4, 77, 81, 84, 84]))
+    let two = ["A", "B"].map { Device(sn: $0, name: $0, online: true, product: "") }
+    MainActor.assumeIsolated {
+        precondition(Model.visible(two, hidden: ["A"]).map(\.sn) == ["B"], "приховану станцію не показуємо")
+        precondition(Model.visible(two, hidden: ["A", "B"]).count == 2, "приховано всі = показуємо всі")
+    }
     print("selftest ok")
     exit(0)
 }
