@@ -323,7 +323,7 @@ enum EcoFlowAPI {
                 s.batteryW = a * v / 1e6                                              // мА × мВ
                 s.dcInW = n("mppt.inWatts"); s.panelV = n("mppt.inVol") / 1000        // вати й мВ, не десяті частки, як у DELTA Pro
                 s.xboost = (i("inv.cfgAcXboost") ?? 0) == 1
-                s.maxSoc = i("bms_emsStatus.maxChargeSoc"); s.minSoc = i("bms_emsStatus.minDsgSoc")
+                s.maxSoc = i("bms_emsStatus.maxChargeSoc"); s.minSoc = i("bms_emsStatus.minDsgSoc"); s.acChargeW = i("mppt.cfgChgWatts")
                 ports()
                 if let full = number(f["bms_bmsStatus.fullCap"]), let soc = s.soc {   // мА·год × номінал 51,2 В
                     let wh = full / 1000 * 51.2 / 100
@@ -374,7 +374,7 @@ final class Model: ObservableObject {
 
     init() { selectedSN = defaults.string(forKey: "selectedSN") }
 
-    /// Обраний пристрій (його показує картка, ним керуємо).
+    /// Обраний пристрій: ним керуємо, його історія на графіках.
     var snap: Snapshot? { selectedSN.flatMap { snaps[$0] } }
     var selectedDevice: Device? { devices.first { $0.sn == selectedSN } }
     var title: String { selectedDevice?.name ?? "EcoFlow" }
@@ -431,8 +431,6 @@ final class Model: ObservableObject {
         let h = solarHours
         if let r = await SolarHistory.fetch(host: host, hours: h), h == solarHours { solar = r }
     }
-
-    var isStale: Bool { snap?.stale ?? true }
 
     var dirty: Bool {
         guard let s = snap, s.supportsControls else { return false }
@@ -510,6 +508,8 @@ final class Model: ObservableObject {
             }
         }
         error = firstError
+        // керування є лише в DELTA Pro: обраною тримаємо її, а не станцію, яку тільки читаємо
+        if let s = snap, !s.supportsControls, let d = devices.first(where: { snaps[$0.sn]?.supportsControls == true }) { select(d.sn) }
         syncEdits()
         return firstError == nil
     }

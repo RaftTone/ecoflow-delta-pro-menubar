@@ -188,8 +188,6 @@ func renderCards(to dir: URL) {
         if dirty { m.editMax = 90; m.editMin = 15; m.editSpeed = 2000 }
         return m
     }
-    let multi = fake(soc: 73, grid: false, dirty: false, multi: true)
-    multi.selectedSN = "B"                                   // обрано модель без керування: картка лише читає
     func delta2(_ f: [String: Any], age: TimeInterval = 0) -> Model {          // справжній розбір полів DELTA 2
         let m = fake(soc: 0, grid: false, dirty: false)
         let base: [String: Any] = ["bms_emsStatus.f32LcdShowSoc": 88, "bms_emsStatus.minDsgSoc": 10, "bms_bmsStatus.amp": -820, "bms_bmsStatus.vol": 52400, "bms_bmsStatus.fullCap": 19232,
@@ -219,16 +217,13 @@ func renderCards(to dir: URL) {
                                     ("blackout", fake(soc: 73, grid: false, dirty: false)),
                                     ("grid", fake(soc: 34, grid: true, dirty: false)),
                                     ("edit", fake(soc: 73, grid: false, dirty: true)),
-                                    ("multi-delta", fake(soc: 73, grid: false, dirty: false, multi: true)),
-                                    ("multi-readonly", multi)]
+                                    ("multi-delta", fake(soc: 73, grid: false, dirty: false, multi: true))]
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     for (name, model) in cases {
         for (scheme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", NSAppearance.Name.aqua)] {
             let host = NSHostingView(rootView: CardView(model: model, opaque: true).fixedSize(horizontal: false, vertical: true))
             host.appearance = NSAppearance(named: appearance)
-            host.frame = NSRect(x: 0, y: 0, width: 320, height: 10)
-            let h = host.fittingSize.height
-            host.frame = NSRect(x: 0, y: 0, width: 320, height: h)
+            host.frame = NSRect(origin: .zero, size: host.fittingSize)
             host.layoutSubtreeIfNeeded()
             guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { continue }
             rep.size = host.bounds.size

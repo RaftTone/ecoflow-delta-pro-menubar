@@ -17,7 +17,7 @@ private struct Tile<Content: View>: View {
     var body: some View {
         content
             .padding(.horizontal, 10).padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)      // плитки одного рядка однакові заввишки
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.07)))
     }
 }
@@ -66,6 +66,7 @@ private struct BatteryBar: View {
     var pending = false
     var enabled = true
     var showLimits = true
+    var draggable = true                       // false = межі лише видно, ручок нема
     @State private var active: Int?            // 0 = нижня ручка, 1 = верхня
 
     private let barH: CGFloat = 24
@@ -98,6 +99,8 @@ private struct BatteryBar: View {
                 if showLimits {
                 label(L.t("Discharge to", "Розряд до"), minSoc, leading: true).offset(x: min(max(x(Double(minSoc)) + 7, 0), w - 96), y: barH + 22)
                 label(L.t("Charge to", "Заряд до"), maxSoc, leading: false).offset(x: min(max(x(Double(maxSoc)) - 103, 0), w - 96), y: barH + 22)
+                }
+                if showLimits && draggable {
                 knob(at: x(Double(minSoc)), isActive: active == 0)
                 knob(at: x(Double(maxSoc)), isActive: active == 1)
                 Rectangle().fill(Color.clear).contentShape(Rectangle())
@@ -345,7 +348,7 @@ private struct GridTile: View {
                         Spacer()
                     }
                 }
-                chart.frame(height: 64)
+                chart.frame(minHeight: 64, idealHeight: 64, maxHeight: .infinity)
             }
         }
     }
@@ -410,72 +413,95 @@ struct CardView: View {
     var onRefresh: () -> Void = {}
     var onQuit: () -> Void = {}
 
+    private static let columnW: CGFloat = 296
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            header
-            if model.devices.count > 1 { deviceStrip }
-            if let s = model.snap {
-                Group {
-                    hero(s)
-                    if s.stale { Text(staleText(s)).font(.system(size: 11)).foregroundStyle(.secondary) }
-                }
-                BatteryBar(soc: s.soc ?? 0, minSoc: $model.editMin, maxSoc: $model.editMax,
-                           pending: model.dirty, enabled: !model.busy, showLimits: s.supportsControls)
-                flows(s).opacity(s.stale ? 0.4 : 1)
-                if model.solarHost != nil || model.solar != nil {
-                    SolarTile(model: model, nowW: s.solarW, nowV: s.fromCar ? 0 : s.panelV, carW: s.fromCar ? s.dcInW : 0, surplus: s.solarSurplus, stale: s.stale)
-                    GridTile(model: model, s: s)
-                }
-                if s.supportsControls {
-                    ports(s).opacity(s.stale ? 0.4 : 1)
-                    controls(s)
-                } else {
-                    if s.readsPorts { ports(s).opacity(s.stale ? 0.4 : 1) }
-                    Text(L.t("Read-only for this model: controls are available for the first-generation DELTA Pro only.",
-                             "Цю модель лише читаємо: керування є тільки для DELTA Pro першого покоління."))
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
-                }
-            } else {
+        VStack(alignment: .leading, spacing: 10) {
+            if model.devices.isEmpty {
                 Text(model.error ?? L.t("Loading…", "Завантажую…")).foregroundStyle(.secondary)
+                    .frame(width: Self.columnW, alignment: .leading)
+            } else if model.devices.count > 3 {              // більше трьох на екран не влізе: гортаємо вбік
+                ScrollView(.horizontal) { stations }.frame(width: 3 * Self.columnW + 2 * Self.gap)
+            } else {
+                stations
             }
             footer
         }
         .padding(12)
-        .frame(width: 320)
+        .fixedSize()
         .background(opaque ? Color(nsColor: .windowBackgroundColor) : Color.clear)
     }
 
-    // — шапка
-    private var header: some View {
-        HStack(spacing: 6) {
-            Text(model.title).font(.system(size: 13, weight: .semibold, design: .rounded))
-            Circle().fill(model.isStale ? Color.efOrange : Color.efGreen).frame(width: 6, height: 6)
-            Spacer()
-            if let t = model.snap?.tempC {
-                Label(String(Int(t.rounded())) + " °C", systemImage: "thermometer.medium")
-                    .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+    private static let gap: CGFloat = 16
+    private var hasCharts: Bool { model.solarHost != nil || model.solar != nil }
+
+    /// Станції стовпчиками, блоки рядками спільної сітки: однакові блоки завжди на одному рівні.
+    private var stations: some View {
+        let many = model.devices.count > 1
+        return Grid(alignment: .topLeading, horizontalSpacing: Self.gap, verticalSpacing: 8) {
+            GridRow { ForEach(model.devices) { header($0).frame(width: Self.columnW) } }
+            row { _, s in hero(s) }
+            if model.devices.contains(where: { model.snaps[$0.sn]?.stale == true }) {
+                row { _, s in Text(s.stale ? staleText(s) : " ").font(.system(size: 11)).foregroundStyle(.secondary) }
+            }
+            row { d, s in
+                let edits = d.sn == model.selectedSN          // чернетка меж і швидкості одна: для обраної станції
+                BatteryBar(soc: s.soc ?? 0, minSoc: edits ? $model.editMin : .constant(s.minSoc ?? 0), maxSoc: edits ? $model.editMax : .constant(s.maxSoc ?? 100),
+                           pending: edits && model.dirty, enabled: edits && s.supportsControls && !model.busy,
+                           showLimits: s.minSoc != nil && s.maxSoc != nil, draggable: edits && s.supportsControls)
+            }
+            row { _, s in flows(s).opacity(s.stale ? 0.4 : 1) }
+            if !many, hasCharts, let s = model.snap {
+                GridRow { solarTile(s) }
+                GridRow { GridTile(model: model, s: s) }
+            }
+            row { _, s in if s.supportsControls || s.readsPorts { ports(s).opacity(s.stale ? 0.4 : 1) } }
+            row { d, s in if s.acChargeW != nil { speedTile(s, edits: d.sn == model.selectedSN && s.supportsControls) } }
+            row { d, s in
+                if s.supportsControls, d.sn == model.selectedSN {
+                    applyRow
+                } else if s.supportsControls {
+                    Chip(title: L.t("Control this station", "Керувати цією станцією"), enabled: !model.busy) { model.select(d.sn) }
+                } else {
+                    Text(L.t("Read-only for this model", "Цю модель лише читаємо")).font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+            }
+            if many, hasCharts, let s = model.snap {          // журнал один, тож графіки спільним рядом
+                Text(L.t("History: ", "Історія: ") + model.title).font(.system(size: 11)).foregroundStyle(.secondary)
+                GridRow {
+                    solarTile(s).frame(width: Self.columnW)
+                    GridTile(model: model, s: s).frame(width: Self.columnW)
+                }
+            }
+        }
+        .fixedSize()
+    }
+
+    private func row<V: View>(@ViewBuilder _ cell: @escaping (Device, Snapshot) -> V) -> some View {
+        GridRow {
+            ForEach(model.devices) { d in
+                Group {
+                    if let s = model.snaps[d.sn] { cell(d, s) }
+                }
+                .frame(width: Self.columnW, alignment: .topLeading)
             }
         }
     }
 
-    // — перемикач пристроїв (з'являється, коли їх більше одного)
-    private var deviceStrip: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 6) {
-            ForEach(model.devices) { d in
-                let on = d.sn == model.selectedSN
-                let pct = model.snaps[d.sn]?.soc.map { "\(Int($0.rounded()))%" } ?? "–"
-                HStack(spacing: 5) {
-                    Circle().fill(d.online ? Color.efGreen : Color.secondary.opacity(0.5)).frame(width: 5, height: 5)
-                    Text(d.name).font(.system(size: 11, weight: on ? .semibold : .regular)).lineLimit(1).minimumScaleFactor(0.8)
-                    Spacer(minLength: 2)
-                    Text(verbatim: pct).font(.system(size: 11, weight: .semibold, design: .rounded)).foregroundStyle(on ? Color.efGreen : Color.secondary)
-                }
-                .padding(.horizontal, 9).padding(.vertical, 4)
-                .frame(maxWidth: .infinity)
-                .background(Capsule().fill(on ? Color.primary.opacity(0.14) : Color.primary.opacity(0.06)))
-                .opacity(d.online ? 1 : 0.55)
-                .contentShape(Capsule())
-                .onTapGesture { model.select(d.sn) }
+    private func solarTile(_ s: Snapshot) -> some View {
+        SolarTile(model: model, nowW: s.solarW, nowV: s.fromCar ? 0 : s.panelV, carW: s.fromCar ? s.dcInW : 0, surplus: s.solarSurplus, stale: s.stale)
+    }
+
+    // — шапка стовпчика
+    private func header(_ d: Device) -> some View {
+        let s = model.snaps[d.sn]
+        return HStack(spacing: 6) {
+            Text(d.name).font(.system(size: 13, weight: .semibold, design: .rounded)).lineLimit(1)
+            Circle().fill(s?.stale ?? true ? Color.efOrange : Color.efGreen).frame(width: 6, height: 6)
+            Spacer()
+            if let t = s?.tempC {
+                Label(String(Int(t.rounded())) + " °C", systemImage: "thermometer.medium")
+                    .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
             }
         }
     }
@@ -496,6 +522,7 @@ struct CardView: View {
             }
             Spacer(minLength: 0)
         }
+        .frame(height: 34, alignment: .bottom)               // «1 хв» і «Заряджається» різного кегля, рядок однаковий
     }
 
     private func heroParts(_ s: Snapshot) -> (String, Double?, String?) {
@@ -606,22 +633,26 @@ struct CardView: View {
     }
 
     // — керування: межі тягнуться по шкалі, тут швидкість і «Застосувати»
-    private func controls(_ s: Snapshot) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Tile {
-                VStack(spacing: 6) {
-                    HStack(spacing: 6) {
-                        Text(L.t("Charging speed", "Швидкість зарядки")).font(.system(size: 12))
-                        Spacer()
+    private func speedTile(_ s: Snapshot, edits: Bool) -> some View {
+        Tile {
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(L.t("Charging speed", "Швидкість зарядки")).font(.system(size: 12))
+                    Spacer()
+                    if edits {
                         RoundButton(symbol: "minus", enabled: model.editSpeed > Model.speedRange.lowerBound && !model.busy) {
                             model.editSpeed = max(Model.speedRange.lowerBound, model.editSpeed - 100)
                         }
-                        Text(verbatim: "\(model.editSpeed) \(L.w)").font(.system(size: 12, weight: .semibold, design: .rounded)).monospacedDigit()
-                            .frame(minWidth: 58)
+                    }
+                    Text(verbatim: "\(edits ? model.editSpeed : s.acChargeW ?? 0) \(L.w)").font(.system(size: 12, weight: .semibold, design: .rounded)).monospacedDigit()
+                        .frame(minWidth: edits ? 58 : nil, minHeight: 22)
+                    if edits {
                         RoundButton(symbol: "plus", enabled: model.editSpeed < Model.speedRange.upperBound && !model.busy) {
                             model.editSpeed = min(Model.speedRange.upperBound, model.editSpeed + 100)
                         }
                     }
+                }
+                if edits {
                     HStack(spacing: 5) {
                         ForEach([500, 1000, 1500, 2900], id: \.self) { w in
                             Chip(title: String(w), filled: model.editSpeed == w, small: true) { model.editSpeed = w }
@@ -630,6 +661,11 @@ struct CardView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var applyRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 if model.dirty || model.busy {
                     Chip(title: model.busy ? L.t("Applying…", "Застосовую…") : L.t("Apply", "Застосувати"), filled: true, enabled: model.dirty && !model.busy) {
@@ -652,8 +688,9 @@ struct CardView: View {
         HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 1) {
                 if let e = model.error { Text("⚠️ \(e)").font(.system(size: 10)).foregroundStyle(Color.efOrange) }
-                if let t = model.snap?.fetched {
-                    Text((model.isStale ? L.t("Data is stale, last at ", "Дані застаріли, останні о ") : L.t("Updated at ", "Оновлено о ")) + Self.clock.string(from: t))
+                let shown = model.devices.compactMap { model.snaps[$0.sn] }
+                if let t = shown.map(\.fetched).max() {
+                    Text((shown.allSatisfy(\.stale) ? L.t("Data is stale, last at ", "Дані застаріли, останні о ") : L.t("Updated at ", "Оновлено о ")) + Self.clock.string(from: t))
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
             }
