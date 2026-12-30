@@ -136,7 +136,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         b.image = Look.rings(shown.isEmpty ? [(nil, false, true)] : shown.map { d in
             (d.snap?.soc, d.snap.map { $0.netCharging && !$0.stale } ?? false, d.snap?.stale ?? true)      // застарілі дані = притемнене кільце
         })
-        let sun = snaps.map(\.dcInW).reduce(0, +)                  // ват від сонця чи авто поруч із кільцями, лише число
+        let sun = snaps.map(\.solarW).reduce(0, +)                 // лише сонце; авто видно в картці
         let green = snaps.contains { $0.solarSurplus }
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         let t = NSMutableAttributedString(string: sun >= 5 ? " \(Int(sun.rounded()))W" : "", attributes: [
