@@ -205,6 +205,7 @@ private struct SolarTile: View {
         .task(id: model.solarHours) {                      // поки картка на екрані: оновлювати раз на хвилину
             while !Task.isCancelled {
                 await model.loadSolar()
+                await model.loadAuto()
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
             }
         }
@@ -658,6 +659,11 @@ struct CardView: View {
                             Chip(title: String(w), filled: model.editSpeed == w, small: true) { model.editSpeed = w }
                         }
                         Spacer(minLength: 0)
+                        if let on = model.autoSpeed {
+                            Chip(title: L.t("Auto", "Авто"), filled: on, enabled: !model.autoBusy, small: true) { Task { await model.toggleAuto() } }
+                                .help(on ? L.t("The server picks the charging speed. Click to set it yourself", "Швидкість підбирає сервер. Натисни, щоб ставити самому")
+                                         : L.t("You set the charging speed. Click to let the server pick it", "Швидкість ставиш ти. Натисни, щоб підбирав сервер"))
+                        }
                     }
                 }
             }

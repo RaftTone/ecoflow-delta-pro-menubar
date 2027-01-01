@@ -130,6 +130,37 @@ struct Snapshot {
     var netCharging: Bool { externalInW > 5 && externalInW > shownOutW }
 }
 
+// MARK: - Сервер (Pi) по ssh
+
+enum PiHost {
+    /// `host` = запис із ~/.ssh/config (ключі без пароля). nil = не відповів або команда впала.
+    static func run(_ host: String, _ command: String) async -> Data? {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+                p.arguments = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "--", host, command]
+                let out = Pipe()
+                p.standardOutput = out
+                p.standardError = Pipe()
+                guard (try? p.run()) != nil else { return cont.resume(returning: nil) }
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                cont.resume(returning: p.terminationStatus == 0 ? data : nil)
+            }
+        }
+    }
+
+    /// Автошвидкість зарядки (ecoflow_autocharge.py на сервері): файл autocharge.off = вимкнено.
+    /// `set` nil = лише прочитати. Повертає стан ПІСЛЯ дії; nil = скрипта там нема або сервер мовчить.
+    static func autoSpeed(_ host: String, set on: Bool? = nil) async -> Bool? {
+        let act = on.map { $0 ? "rm -f autocharge.off && " : "touch autocharge.off && " } ?? ""
+        let cmd = "cd ~/ajax && test -f ecoflow_autocharge.py && \(act)if test -e autocharge.off; then echo off; else echo on; fi"
+        guard let d = await run(host, cmd), let s = String(data: d, encoding: .utf8) else { return nil }
+        return ["on": true, "off": false][s.trimmingCharacters(in: .whitespacesAndNewlines)]
+    }
+}
+
 // MARK: - Журнал сонця (веде Pi: ecoflow_solar_log.py, раз на хвилину; Mac читає його по ssh)
 
 struct SolarHistory {
@@ -155,33 +186,19 @@ struct SolarHistory {
 
     static let hoursChoices: [Double] = [1, 6, 24, 72, 168, 720]
 
-    /// `host` = запис із ~/.ssh/config (ключі без пароля). Скрипт лежить у ~/ajax на сервері.
+    /// Скрипт лежить у ~/ajax на сервері.
     static func fetch(host: String, hours: Double) async -> SolarHistory? {
-        await withCheckedContinuation { cont in
-            DispatchQueue.global().async {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-                p.arguments = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "--", host,
-                               "~/ajax/.venv/bin/python ~/ajax/ecoflow_solar_log.py --history \(hours)"]
-                let out = Pipe()
-                p.standardOutput = out
-                p.standardError = Pipe()
-                guard (try? p.run()) != nil else { return cont.resume(returning: nil) }
-                let data = out.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                guard p.terminationStatus == 0,
-                      let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let since = o["since"] as? Double, let now = o["now"] as? Double,
-                      let pts = o["points"] as? [[Double]] else { return cont.resume(returning: nil) }
-                cont.resume(returning: SolarHistory(
-                    since: Date(timeIntervalSince1970: since), now: Date(timeIntervalSince1970: now),
-                    wh: (o["wh"] as? Double) ?? 0,
-                    points: pts.compactMap { $0.count >= 3 ? (Date(timeIntervalSince1970: $0[0]), $0[1], $0[2]) : nil },
-                    volts: pts.compactMap { $0.count >= 8 && $0[5] > 0 ? (Date(timeIntervalSince1970: $0[0]), $0[5], $0[6], $0[7]) : nil },
-                    car: pts.compactMap { $0.count >= 9 && $0[8] > 0 ? (Date(timeIntervalSince1970: $0[0]), $0[8]) : nil },
-                    carWh: (o["car_wh"] as? Double) ?? 0))
-            }
-        }
+        guard let data = await PiHost.run(host, "~/ajax/.venv/bin/python ~/ajax/ecoflow_solar_log.py --history \(hours)"),
+              let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let since = o["since"] as? Double, let now = o["now"] as? Double,
+              let pts = o["points"] as? [[Double]] else { return nil }
+        return SolarHistory(
+            since: Date(timeIntervalSince1970: since), now: Date(timeIntervalSince1970: now),
+            wh: (o["wh"] as? Double) ?? 0,
+            points: pts.compactMap { $0.count >= 3 ? (Date(timeIntervalSince1970: $0[0]), $0[1], $0[2]) : nil },
+            volts: pts.compactMap { $0.count >= 8 && $0[5] > 0 ? (Date(timeIntervalSince1970: $0[0]), $0[5], $0[6], $0[7]) : nil },
+            car: pts.compactMap { $0.count >= 9 && $0[8] > 0 ? (Date(timeIntervalSince1970: $0[0]), $0[8]) : nil },
+            carWh: (o["car_wh"] as? Double) ?? 0)
     }
 }
 
@@ -430,6 +447,24 @@ final class Model: ObservableObject {
         guard let host = solarHost else { return }
         let h = solarHours
         if let r = await SolarHistory.fetch(host: host, hours: h), h == solarHours { solar = r }
+    }
+
+    /// Автошвидкість на сервері. nil = невідомо (сервера чи скрипта нема), тоді кнопки «Авто» не показуємо.
+    @Published var autoSpeed: Bool?
+    @Published var autoBusy = false
+
+    func loadAuto() async {
+        guard let host = solarHost, !autoBusy else { return }
+        let now = await PiHost.autoSpeed(host)
+        if !autoBusy { autoSpeed = now }
+    }
+
+    func toggleAuto() async {
+        guard let host = solarHost, let on = autoSpeed, !autoBusy else { return }
+        autoBusy = true
+        defer { autoBusy = false }
+        if let now = await PiHost.autoSpeed(host, set: !on) { autoSpeed = now }
+        else { result = [L.t("⚠️ Auto: the server did not answer", "⚠️ Авто: сервер не відповів")] }
     }
 
     var dirty: Bool {

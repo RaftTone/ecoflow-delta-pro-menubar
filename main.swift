@@ -178,6 +178,7 @@ func renderCards(to dir: URL) {
         m.devices = [Device(sn: "A", name: "DELTA Pro", online: true, product: "")]
         m.snaps["A"] = s
         m.selectedSN = "A"
+        m.autoSpeed = grid
         if multi {
             var r = Snapshot(); r.soc = 88; r.acOutW = 40; r.totalOutW = 42; r.dsgRemainMin = 540; r.tempC = 24
             var g = Snapshot(); g.soc = 41; g.acInW = 300; g.totalOutW = 60; g.chgRemainMin = 130; g.tempC = 22
